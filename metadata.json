@@ -1,0 +1,6 @@
+{
+  "name": "ChobiMotion — Status Video Editor",
+  "description": "Alight Motion-inspired multi-layer status video & motion graphics studio with keyframe animation, bezier graph curves, effects, audio beat sync, and HD video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
