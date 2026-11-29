@@ -150,13 +150,15 @@ export function evaluateLayerTransform(layer: Layer, globalTimeMs: number) {
     'scale',
     'rotation',
     'opacity',
+    'blur',
   ];
 
-  const result = { ...layer.transform };
+  const result = { ...layer.transform, blur: layer.transform.blur ?? 0 };
   for (const prop of props) {
+    const baseVal = prop === 'blur' ? (layer.transform.blur ?? 0) : layer.transform[prop];
     result[prop] = evaluateKeyframes(
       layer.keyframes[prop],
-      layer.transform[prop],
+      baseVal,
       localTimeMs
     );
   }

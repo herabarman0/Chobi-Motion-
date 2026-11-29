@@ -1,6 +1,8 @@
 import {
   ASPECT_RATIOS,
+  ColorAdjustment,
   ColorFilterPreset,
+  HslChannelId,
   Layer,
   OverlayLayer,
   Project,
@@ -11,6 +13,16 @@ import { evaluateLayerTransform } from './easing';
 
 const imageCache = new Map<string, HTMLImageElement>();
 const videoCache = new Map<string, HTMLVideoElement>();
+let gradingCanvas: HTMLCanvasElement | null = null;
+
+function getGradingCanvas(w: number, h: number): HTMLCanvasElement {
+  if (!gradingCanvas) {
+    gradingCanvas = document.createElement('canvas');
+  }
+  if (gradingCanvas.width !== w) gradingCanvas.width = w;
+  if (gradingCanvas.height !== h) gradingCanvas.height = h;
+  return gradingCanvas;
+}
 
 export function getOrLoadImage(
   src: string,
@@ -43,6 +55,9 @@ export function getOrLoadVideo(
     vid.onloadeddata = () => {
       onLoaded?.();
     };
+    vid.onseeked = () => {
+      onLoaded?.();
+    };
     vid.src = src;
     videoCache.set(src, vid);
   }
@@ -67,22 +82,26 @@ export function syncVideoElements(
       continue;
     }
 
+    const dur = Math.max(0.1, vid.duration || 10);
     const targetSec =
-      ((timeMs - layer.startTimeMs + layer.mediaOffsetMs) / 1000) %
-      Math.max(0.1, vid.duration || 10);
+      Math.max(0, (timeMs - layer.startTimeMs + layer.mediaOffsetMs) / 1000) % dur;
 
     if (isPlaying) {
       vid.muted = layer.muted;
       vid.volume = Math.max(0, Math.min(1, layer.volume / 100));
-      if (Math.abs(vid.currentTime - targetSec) > 0.25) {
+      if (!vid.seeking && Math.abs(vid.currentTime - targetSec) > 0.35) {
         vid.currentTime = targetSec;
       }
       if (vid.paused) {
-        void vid.play().catch(() => {});
+        void vid.play().catch(() => {
+          // If browser blocks unmuted autoplay, keep video playing muted rather than freezing
+          vid.muted = true;
+          void vid.play().catch(() => {});
+        });
       }
     } else {
       if (!vid.paused) vid.pause();
-      if (Math.abs(vid.currentTime - targetSec) > 0.04) {
+      if (!vid.seeking && Math.abs(vid.currentTime - targetSec) > 0.03) {
         vid.currentTime = targetSec;
       }
     }
@@ -99,6 +118,8 @@ export interface RenderOptions {
   showGizmo?: boolean;
   snapGuides?: SnapGuides;
   onAssetLoad?: () => void;
+  bypassColorForLayerId?: string | null;
+  isExport?: boolean;
 }
 
 function drawRoundedRectPath(
@@ -462,6 +483,195 @@ function getColorFilterCss(filter?: ColorFilterPreset): string[] {
   }
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return `rgba(0,0,0,${alpha})`;
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+const HSL_CHANNEL_CENTERS: { id: HslChannelId; center: number; width: number }[] = [
+  { id: 'red', center: 0, width: 32 },
+  { id: 'orange', center: 28, width: 28 },
+  { id: 'yellow', center: 58, width: 30 },
+  { id: 'green', center: 120, width: 52 },
+  { id: 'cyan', center: 180, width: 36 },
+  { id: 'blue', center: 240, width: 42 },
+  { id: 'purple', center: 295, width: 45 },
+];
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) * 0.5;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+
+function hueToRgb(p: number, q: number, t: number): number {
+  let tt = t;
+  if (tt < 0) tt += 1;
+  if (tt > 1) tt -= 1;
+  if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+  if (tt < 1 / 2) return q;
+  if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+  return p;
+}
+
+function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] {
+  if (s <= 0.0001) return [l, l, l];
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [
+    hueToRgb(p, q, h + 1 / 3),
+    hueToRgb(p, q, h),
+    hueToRgb(p, q, h - 1 / 3),
+  ];
+}
+
+function hasActiveHsl(adj?: ColorAdjustment): boolean {
+  if (!adj?.hsl) return false;
+  return HSL_CHANNEL_CENTERS.some(({ id }) => {
+    const ch = adj.hsl?.[id];
+    return ch && (ch.h !== 0 || ch.s !== 0 || ch.l !== 0);
+  });
+}
+
+function applyPixelColorGrading(
+  imgData: ImageData,
+  adj: ColorAdjustment
+) {
+  const data = imgData.data;
+  const w = imgData.width;
+  const h = imgData.height;
+
+  const shadows = adj.shadows || 0;
+  const highlights = adj.highlights || 0;
+  const vibrance = adj.vibrance || 0;
+  const sharpen = adj.sharpen || 0;
+  const hslEnabled = hasActiveHsl(adj);
+
+  const activeChannels = hslEnabled
+    ? HSL_CHANNEL_CENTERS.map((meta) => ({
+        ...meta,
+        shift: adj.hsl?.[meta.id] || { h: 0, s: 0, l: 0 },
+      })).filter(
+        (c) => c.shift.h !== 0 || c.shift.s !== 0 || c.shift.l !== 0
+      )
+    : [];
+
+  if (shadows !== 0 || highlights !== 0 || vibrance !== 0 || hslEnabled) {
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] === 0) continue;
+      let r = data[i] / 255;
+      let g = data[i + 1] / 255;
+      let b = data[i + 2] / 255;
+
+      // Shadows & Highlights tonal recovery
+      if (shadows !== 0 || highlights !== 0) {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        let delta = 0;
+        if (shadows !== 0) {
+          const sw = Math.pow(Math.max(0, 1 - lum * 1.65), 1.5);
+          delta += (shadows / 50) * 0.32 * sw;
+        }
+        if (highlights !== 0) {
+          const hw = Math.pow(Math.max(0, (lum - 0.35) / 0.65), 1.5);
+          delta += (highlights / 50) * 0.32 * hw;
+        }
+        if (delta !== 0) {
+          r = Math.max(0, Math.min(1, r + delta));
+          g = Math.max(0, Math.min(1, g + delta));
+          b = Math.max(0, Math.min(1, b + delta));
+        }
+      }
+
+      // Smart Vibrance (boosts muted hues without clipping saturated tones)
+      if (vibrance !== 0) {
+        const max = Math.max(r, g, b);
+        const avg = (r + g + b) / 3;
+        const sat = max - Math.min(r, g, b);
+        const amt = ((vibrance / 100) * 1.1) * (1 - sat);
+        r = Math.max(0, Math.min(1, r + (r - avg) * amt));
+        g = Math.max(0, Math.min(1, g + (g - avg) * amt));
+        b = Math.max(0, Math.min(1, b + (b - avg) * amt));
+      }
+
+      // 7-Channel Pro HSL Mixer
+      if (activeChannels.length > 0) {
+        let [hue, sat, lum] = rgbToHsl(r, g, b);
+        if (sat > 0.03) {
+          let dh = 0;
+          let ds = 0;
+          let dl = 0;
+          for (const ch of activeChannels) {
+            let diff = Math.abs(hue - ch.center);
+            if (diff > 180) diff = 360 - diff;
+            if (diff < ch.width) {
+              const weight = 0.5 * (1 + Math.cos((Math.PI * diff) / ch.width));
+              dh += (ch.shift.h / 50) * 35 * weight;
+              ds += (ch.shift.s / 50) * 0.55 * weight;
+              dl += (ch.shift.l / 50) * 0.32 * weight;
+            }
+          }
+          if (dh !== 0 || ds !== 0 || dl !== 0) {
+            hue = (hue + dh + 360) % 360;
+            sat = Math.max(0, Math.min(1, sat + ds * sat + (ds > 0 ? ds * 0.25 : 0)));
+            lum = Math.max(0, Math.min(1, lum + dl));
+            [r, g, b] = hslToRgb(hue, sat, lum);
+          }
+        }
+      }
+
+      data[i] = Math.round(r * 255);
+      data[i + 1] = Math.round(g * 255);
+      data[i + 2] = Math.round(b * 255);
+    }
+  }
+
+  // Fast 4-neighbor Unsharp Mask / Sharpen
+  if (sharpen > 0) {
+    const amt = (sharpen / 100) * 0.58;
+    const src = new Uint8ClampedArray(data);
+    const rowStride = w * 4;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const idx = y * rowStride + x * 4;
+        if (src[idx + 3] === 0) continue;
+        for (let c = 0; c < 3; c++) {
+          const center = src[idx + c];
+          const avgN =
+            (src[idx - 4 + c] +
+              src[idx + 4 + c] +
+              src[idx - rowStride + c] +
+              src[idx + rowStride + c]) *
+            0.25;
+          const sharpened = center + (center - avgN) * amt * 4;
+          data[idx + c] =
+            sharpened < 0 ? 0 : sharpened > 255 ? 255 : Math.round(sharpened);
+        }
+      }
+    }
+  }
+}
+
 function evaluateClipInOut(layer: Layer, localTimeMs: number, W: number, H: number) {
   let dx = 0;
   let dy = 0;
@@ -594,21 +804,32 @@ export function renderProjectFrame(
     const t = evaluateLayerTransform(layer, timeMs);
     const clipAnim = evaluateClipInOut(layer, localTimeMs, W, H);
 
+    const bypassColor = options.bypassColorForLayerId === layer.id;
+    const adj = bypassColor ? undefined : layer.colorAdjust;
+
     let effDx = 0;
     let effDy = 0;
     let effScale = 1;
     let effRot = 0;
-    let blurPx = 0;
+    let blurPx = t.blur || 0;
     let glowBlur = 0;
     let glowColor = '#00e5d1';
     let rgbSplitPx = 0;
-    let brightness = 100 + (layer.colorAdjust?.brightness || 0);
-    let contrast = 100 + (layer.colorAdjust?.contrast || 0);
-    let saturate = 100 + (layer.colorAdjust?.saturation || 0);
-    const temperature = layer.colorAdjust?.temperature || 0;
-    const tint = layer.colorAdjust?.tint || 0;
-    const fadeVal = layer.colorAdjust?.fade || 0;
-    const adjVignette = layer.colorAdjust?.vignette || 0;
+
+    const exposureMult = adj?.exposure ? Math.pow(2, adj.exposure / 36) : 1;
+    let brightness = (100 + (adj?.brightness || 0)) * exposureMult;
+    let contrast = 100 + (adj?.contrast || 0);
+    let saturate = 100 + (adj?.saturation || 0);
+    const hueShift = adj?.hue || 0;
+    const temperature = adj?.temperature || 0;
+    const tint = adj?.tint || 0;
+    const fadeVal = adj?.fade || 0;
+    const adjVignette = adj?.vignette || 0;
+    const adjGrain = adj?.grain || 0;
+    const shadowTintStr = adj?.shadowTintStrength || 0;
+    const shadowTintCol = adj?.shadowTintColor || '#0f2d4a';
+    const highlightTintStr = adj?.highlightTintStrength || 0;
+    const highlightTintCol = adj?.highlightTintColor || '#ffd29d';
 
     let flashIntensity = 0;
     let glitchIntensity = 0;
@@ -708,16 +929,21 @@ export function renderProjectFrame(
       ctx.clip();
     }
 
-    const filterParts: string[] = [...getColorFilterCss(layer.colorFilter)];
+    const filterParts: string[] = bypassColor
+      ? []
+      : [...getColorFilterCss(layer.colorFilter)];
     if (blurPx > 0.2) filterParts.push(`blur(${blurPx.toFixed(1)}px)`);
     if (Math.round(brightness) !== 100) {
-      filterParts.push(`brightness(${Math.max(20, brightness).toFixed(0)}%)`);
+      filterParts.push(`brightness(${Math.max(15, brightness).toFixed(0)}%)`);
     }
     if (Math.round(contrast) !== 100) {
       filterParts.push(`contrast(${Math.max(20, contrast).toFixed(0)}%)`);
     }
     if (Math.round(saturate) !== 100) {
       filterParts.push(`saturate(${Math.max(0, saturate).toFixed(0)}%)`);
+    }
+    if (Math.round(hueShift) !== 0) {
+      filterParts.push(`hue-rotate(${Math.round(hueShift)}deg)`);
     }
     if (vhsIntensity > 0) {
       filterParts.push(`sepia(${Math.round(vhsIntensity * 0.25)}%)`);
@@ -732,23 +958,23 @@ export function renderProjectFrame(
       ctx.shadowBlur = glowBlur;
     }
 
-    const drawSinglePass = () => {
+    const drawLayerRaw = (targetCtx: CanvasRenderingContext2D) => {
       if (layer.type === 'image') {
         const img = getOrLoadImage(layer.src, options.onAssetLoad);
         if (img) {
           const hw = layer.width / 2;
           const hh = layer.height / 2;
-          ctx.save();
+          targetCtx.save();
           if (layer.cornerRadius > 0) {
             drawRoundedRectPath(
-              ctx,
+              targetCtx,
               -hw,
               -hh,
               layer.width,
               layer.height,
               layer.cornerRadius
             );
-            ctx.clip();
+            targetCtx.clip();
           }
           const imgRatio = img.naturalWidth / img.naturalHeight;
           const boxRatio = layer.width / layer.height;
@@ -771,11 +997,11 @@ export function renderProjectFrame(
               dw = dh * imgRatio;
             }
           }
-          ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
-          ctx.restore();
+          targetCtx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+          targetCtx.restore();
         } else {
-          ctx.fillStyle = '#1e293b';
-          ctx.fillRect(
+          targetCtx.fillStyle = '#1e293b';
+          targetCtx.fillRect(
             -layer.width / 2,
             -layer.height / 2,
             layer.width,
@@ -787,17 +1013,17 @@ export function renderProjectFrame(
         if (vid) {
           const hw = layer.width / 2;
           const hh = layer.height / 2;
-          ctx.save();
+          targetCtx.save();
           if (layer.cornerRadius > 0) {
             drawRoundedRectPath(
-              ctx,
+              targetCtx,
               -hw,
               -hh,
               layer.width,
               layer.height,
               layer.cornerRadius
             );
-            ctx.clip();
+            targetCtx.clip();
           }
           const vidRatio = (vid.videoWidth || 16) / (vid.videoHeight || 9);
           const boxRatio = layer.width / layer.height;
@@ -820,14 +1046,54 @@ export function renderProjectFrame(
               dw = dh * vidRatio;
             }
           }
-          ctx.drawImage(vid, -dw / 2, -dh / 2, dw, dh);
-          ctx.restore();
+          targetCtx.drawImage(vid, -dw / 2, -dh / 2, dw, dh);
+          targetCtx.restore();
         }
       } else if (layer.type === 'shape') {
-        drawShape(ctx, layer);
+        drawShape(targetCtx, layer);
       } else if (layer.type === 'text') {
-        drawTextLayer(ctx, layer, localTimeMs);
+        drawTextLayer(targetCtx, layer, localTimeMs);
       }
+    };
+
+    const needsPixelGrade =
+      !bypassColor &&
+      adj !== undefined &&
+      ((adj.highlights || 0) !== 0 ||
+        (adj.shadows || 0) !== 0 ||
+        (adj.vibrance || 0) !== 0 ||
+        (adj.sharpen || 0) > 0 ||
+        hasActiveHsl(adj));
+
+    const drawSinglePass = () => {
+      if (needsPixelGrade && adj && (layer.type === 'image' || layer.type === 'video' || layer.type === 'shape')) {
+        const box = getLayerDrawBox(layer, W, H);
+        const maxSide = options.isExport ? 1920 : 460;
+        const scale = Math.min(1, maxSide / Math.max(1, box.w, box.h));
+        const gw = Math.max(2, Math.round(box.w * scale));
+        const gh = Math.max(2, Math.round(box.h * scale));
+        const gCanvas = getGradingCanvas(gw, gh);
+        const gCtx = gCanvas.getContext('2d');
+        if (gCtx) {
+          gCtx.save();
+          gCtx.clearRect(0, 0, gw, gh);
+          gCtx.translate(gw / 2, gh / 2);
+          gCtx.scale(scale, scale);
+          drawLayerRaw(gCtx);
+          gCtx.restore();
+
+          try {
+            const imgData = gCtx.getImageData(0, 0, gw, gh);
+            applyPixelColorGrading(imgData, adj);
+            gCtx.putImageData(imgData, 0, 0);
+            ctx.drawImage(gCanvas, -box.w / 2, -box.h / 2, box.w, box.h);
+            return;
+          } catch {
+            // CORS fallback if external asset taints canvas
+          }
+        }
+      }
+      drawLayerRaw(ctx);
     };
 
     // Velocity Zoom Blur radial halo passes
@@ -898,10 +1164,19 @@ export function renderProjectFrame(
       }
     }
 
-    // CapCut Temperature / Tint / Matte Fade color passes on layer box
-    if (temperature !== 0 || tint !== 0 || fadeVal > 0) {
+    // Pro Temperature / Tint / Split Toning / Matte Fade / Grain passes
+    if (
+      !bypassColor &&
+      (temperature !== 0 ||
+        tint !== 0 ||
+        fadeVal > 0 ||
+        shadowTintStr > 0 ||
+        highlightTintStr > 0 ||
+        adjGrain > 0)
+    ) {
       const box = getLayerDrawBox(layer, W, H);
       ctx.save();
+      ctx.filter = 'none';
       if (layer.cornerRadius > 0) {
         drawRoundedRectPath(
           ctx,
@@ -917,22 +1192,47 @@ export function renderProjectFrame(
         ctx.globalCompositeOperation = 'soft-light';
         ctx.fillStyle =
           temperature > 0
-            ? `rgba(255, 168, 76, ${(temperature / 50) * 0.42})`
-            : `rgba(80, 175, 255, ${(-temperature / 50) * 0.42})`;
+            ? `rgba(255, 168, 76, ${(temperature / 50) * 0.44})`
+            : `rgba(80, 175, 255, ${(-temperature / 50) * 0.44})`;
         ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
       }
       if (tint !== 0) {
         ctx.globalCompositeOperation = 'soft-light';
         ctx.fillStyle =
           tint > 0
-            ? `rgba(235, 95, 210, ${(tint / 50) * 0.36})`
-            : `rgba(72, 220, 130, ${(-tint / 50) * 0.36})`;
+            ? `rgba(235, 95, 210, ${(tint / 50) * 0.38})`
+            : `rgba(72, 220, 130, ${(-tint / 50) * 0.38})`;
+        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+      }
+      if (shadowTintStr > 0) {
+        ctx.globalCompositeOperation = 'lighten';
+        ctx.fillStyle = hexToRgba(shadowTintCol, (shadowTintStr / 100) * 0.35);
+        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+      }
+      if (highlightTintStr > 0) {
+        ctx.globalCompositeOperation = 'soft-light';
+        ctx.fillStyle = hexToRgba(
+          highlightTintCol,
+          (highlightTintStr / 100) * 0.4
+        );
         ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
       }
       if (fadeVal > 0) {
         ctx.globalCompositeOperation = 'lighten';
         ctx.fillStyle = `rgba(38, 42, 54, ${(fadeVal / 100) * 0.52})`;
         ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+      }
+      if (adjGrain > 0) {
+        ctx.globalCompositeOperation = 'overlay';
+        const grainCount = Math.round(adjGrain * 3.5);
+        const frameSeed = Math.floor(localTimeMs / 40);
+        ctx.fillStyle = '#ffffff';
+        for (let gi = 0; gi < grainCount; gi++) {
+          const gx = (seededRand(gi * 2.1 + frameSeed) - 0.5) * box.w;
+          const gy = (seededRand(gi * 4.3 + frameSeed) - 0.5) * box.h;
+          ctx.globalAlpha = 0.06 + seededRand(gi + frameSeed) * 0.14;
+          ctx.fillRect(gx, gy, 2.5, 2.5);
+        }
       }
       ctx.restore();
     }
@@ -1029,8 +1329,6 @@ export function renderProjectFrame(
       ) {
         const t = evaluateLayerTransform(sel, timeMs);
         const box = getLayerDrawBox(sel, W, H);
-        const bw = box.w;
-        const bh = box.h;
         const sf = t.scale / 100;
 
         ctx.save();
@@ -1040,14 +1338,14 @@ export function renderProjectFrame(
 
         ctx.strokeStyle = '#00e5d1';
         ctx.lineWidth = Math.max(2, 3 / sf);
-        ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+        ctx.strokeRect(-bwOrW(box.w) / 2, -box.h / 2, box.w, box.h);
 
         const handleSize = Math.max(14, 18 / sf);
         const corners = [
-          [-bw / 2, -bh / 2],
-          [bw / 2, -bh / 2],
-          [bw / 2, bh / 2],
-          [-bw / 2, bh / 2],
+          [-box.w / 2, -box.h / 2],
+          [box.w / 2, -box.h / 2],
+          [box.w / 2, box.h / 2],
+          [-box.w / 2, box.h / 2],
         ];
         ctx.fillStyle = '#ffffff';
         ctx.strokeStyle = '#00e5d1';
@@ -1068,11 +1366,11 @@ export function renderProjectFrame(
 
         const rotStem = Math.max(44, 52 / sf);
         ctx.beginPath();
-        ctx.moveTo(0, -bh / 2);
-        ctx.lineTo(0, -bh / 2 - rotStem);
+        ctx.moveTo(0, -box.h / 2);
+        ctx.lineTo(0, -box.h / 2 - rotStem);
         ctx.stroke();
         ctx.beginPath();
-        ctx.arc(0, -bh / 2 - rotStem, handleSize * 0.6, 0, Math.PI * 2);
+        ctx.arc(0, -box.h / 2 - rotStem, handleSize * 0.6, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
 
@@ -1080,4 +1378,8 @@ export function renderProjectFrame(
       }
     }
   }
+}
+
+function bwOrW(w: number) {
+  return w;
 }

@@ -9,6 +9,10 @@ import {
   RotateCcw,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  CopyCheck,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   AnimatableProperty,
@@ -19,6 +23,8 @@ import {
   ColorFilterPreset,
   CubicBezierCurve,
   DEFAULT_COLOR_ADJUST,
+  HslChannelId,
+  HslShift,
   Language,
   Layer,
   OverlayKind,
@@ -31,17 +37,33 @@ import { TRANSLATIONS } from '../utils/i18n';
 import { BezierGraphEditor } from './BezierGraphEditor';
 
 export type InspectorTab = 'basic' | 'color' | 'animate' | 'effects';
-export type KeyframePresetId = 'zoomIn' | 'zoomOut' | 'slideReveal' | 'spinPop';
+export type ColorSubTab = 'basic' | 'hsl' | 'tone' | 'lut';
+export type KeyframePresetId =
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'slideReveal'
+  | 'spinPop'
+  | 'whipPan'
+  | 'focusPull';
 
 interface RightInspectorProps {
   lang: Language;
   project: Project;
   selectedLayer: Layer | null;
   playheadMs: number;
+  autoKeyframe: boolean;
+  compareOriginal: boolean;
+  onToggleAutoKeyframe: () => void;
+  onToggleCompareOriginal: () => void;
   onUpdateProjectBackground: (bg: Project['background']) => void;
   onUpdateLayer: (layerId: string, updater: (layer: Layer) => Layer) => void;
+  onApplyColorToAll: (
+    adj: ColorAdjustment,
+    filter?: ColorFilterPreset
+  ) => void;
   onToggleKeyframe: (layerId: string, prop: AnimatableProperty) => void;
   onApplyKeyframePreset: (layerId: string, preset: KeyframePresetId) => void;
+  onClearLayerKeyframes: (layerId: string) => void;
   onJumpKeyframe: (layerId: string, direction: 'prev' | 'next') => void;
   onUpdateTransformProp: (
     layerId: string,
@@ -106,21 +128,107 @@ const COLOR_FILTERS: { id: ColorFilterPreset; label: string }[] = [
   { id: 'noir', label: 'Moody Noir' },
 ];
 
+const PRO_COLOR_GRADES: {
+  id: string;
+  label: string;
+  patch: Partial<ColorAdjustment>;
+}[] = [
+  {
+    id: 'cinemaTeal',
+    label: 'Cinema Teal',
+    patch: {
+      exposure: 4,
+      contrast: 16,
+      highlights: -14,
+      shadows: 12,
+      temperature: -8,
+      vibrance: 24,
+      sharpen: 18,
+      shadowTintColor: '#0e3c4c',
+      shadowTintStrength: 28,
+      highlightTintColor: '#ffbe7d',
+      highlightTintStrength: 22,
+      vignette: 26,
+    },
+  },
+  {
+    id: 'goldenHour',
+    label: 'Golden Glow',
+    patch: {
+      exposure: 8,
+      contrast: 10,
+      highlights: -10,
+      shadows: 18,
+      temperature: 22,
+      tint: 6,
+      vibrance: 28,
+      fade: 12,
+      highlightTintColor: '#ffd485',
+      highlightTintStrength: 28,
+    },
+  },
+  {
+    id: 'crispPortrait',
+    label: 'Crisp HD',
+    patch: {
+      exposure: 5,
+      contrast: 14,
+      highlights: -18,
+      shadows: 16,
+      vibrance: 18,
+      sharpen: 32,
+      vignette: 14,
+    },
+  },
+  {
+    id: 'moodyMatte',
+    label: 'Moody Matte',
+    patch: {
+      exposure: -6,
+      contrast: 22,
+      highlights: -24,
+      shadows: -8,
+      saturation: -22,
+      temperature: -12,
+      fade: 26,
+      vignette: 42,
+    },
+  },
+];
+
+const HSL_CHANNELS: { id: HslChannelId; dot: string; label: string }[] = [
+  { id: 'red', dot: '#ef4444', label: 'Red' },
+  { id: 'orange', dot: '#f97316', label: 'Orange' },
+  { id: 'yellow', dot: '#eab308', label: 'Yellow' },
+  { id: 'green', dot: '#22c55e', label: 'Green' },
+  { id: 'cyan', dot: '#06b6d4', label: 'Cyan' },
+  { id: 'blue', dot: '#3b82f6', label: 'Blue' },
+  { id: 'purple', dot: '#a855f7', label: 'Purple' },
+];
+
 export const RightInspector: React.FC<RightInspectorProps> = ({
   lang,
   project,
   selectedLayer,
   playheadMs,
+  autoKeyframe,
+  compareOriginal,
+  onToggleAutoKeyframe,
+  onToggleCompareOriginal,
   onUpdateProjectBackground,
   onUpdateLayer,
+  onApplyColorToAll,
   onToggleKeyframe,
   onApplyKeyframePreset,
+  onClearLayerKeyframes,
   onJumpKeyframe,
   onUpdateTransformProp,
   onUpdateSegmentCurve,
 }) => {
   const t = TRANSLATIONS[lang];
   const [tab, setTab] = useState<InspectorTab>('basic');
+  const [colorSubTab, setColorSubTab] = useState<ColorSubTab>('basic');
+  const [activeHsl, setActiveHsl] = useState<HslChannelId>('cyan');
   const [graphProp, setGraphProp] = useState<AnimatableProperty>('scale');
 
   if (!selectedLayer) {
@@ -222,13 +330,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   const localTimeMs = Math.max(0, playheadMs - selectedLayer.startTimeMs);
   const currentTf = evaluateLayerTransform(selectedLayer, playheadMs);
-  const adj: ColorAdjustment = selectedLayer.colorAdjust || DEFAULT_COLOR_ADJUST;
+  const adj: ColorAdjustment = {
+    ...DEFAULT_COLOR_ADJUST,
+    ...(selectedLayer.colorAdjust || {}),
+  };
 
   const updateColorAdjust = (patch: Partial<ColorAdjustment>) => {
     onUpdateLayer(selectedLayer.id, (l) => ({
       ...l,
-      colorAdjust: { ...(l.colorAdjust || DEFAULT_COLOR_ADJUST), ...patch },
+      colorAdjust: {
+        ...DEFAULT_COLOR_ADJUST,
+        ...(l.colorAdjust || {}),
+        ...patch,
+      },
     }));
+  };
+
+  const currentHsl: HslShift = adj.hsl?.[activeHsl] || { h: 0, s: 0, l: 0 };
+
+  const updateHslChannel = (patch: Partial<HslShift>) => {
+    updateColorAdjust({
+      hsl: {
+        ...(adj.hsl || {}),
+        [activeHsl]: { ...currentHsl, ...patch },
+      },
+    });
   };
 
   const hasKeyframeNearPlayhead = (prop: AnimatableProperty) => {
@@ -248,6 +374,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     { key: 'scale', label: t.scale, min: 10, max: 350, val: Math.round(currentTf.scale) },
     { key: 'rotation', label: t.rotation, min: -360, max: 360, val: Math.round(currentTf.rotation) },
     { key: 'opacity', label: t.opacity, min: 0, max: 100, val: Math.round(currentTf.opacity) },
+    { key: 'blur', label: t.propBlur, min: 0, max: 40, val: Math.round(currentTf.blur ?? 0) },
   ];
 
   const kfs = [...(selectedLayer.keyframes[graphProp] || [])].sort(
@@ -264,27 +391,32 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     }
   }
 
-  const colorSliders: {
+  const nearKf = kfs.find((k) => Math.abs(k.timeMs - localTimeMs) <= 45) || null;
+
+  const basicColorSliders: {
     key: keyof ColorAdjustment;
     label: string;
     min: number;
     max: number;
     val: number;
   }[] = [
+    { key: 'exposure', label: t.exposure, min: -50, max: 50, val: adj.exposure ?? 0 },
     { key: 'brightness', label: t.brightness, min: -50, max: 50, val: adj.brightness },
     { key: 'contrast', label: t.contrast, min: -50, max: 50, val: adj.contrast },
-    { key: 'saturation', label: t.saturation, min: -100, max: 100, val: adj.saturation },
+    { key: 'highlights', label: t.highlights, min: -50, max: 50, val: adj.highlights ?? 0 },
+    { key: 'shadows', label: t.shadows, min: -50, max: 50, val: adj.shadows ?? 0 },
     { key: 'temperature', label: t.temperature, min: -50, max: 50, val: adj.temperature },
     { key: 'tint', label: t.tint, min: -50, max: 50, val: adj.tint },
-    { key: 'fade', label: t.fade, min: 0, max: 100, val: adj.fade },
-    { key: 'vignette', label: t.vignette, min: 0, max: 100, val: adj.vignette },
+    { key: 'saturation', label: t.saturation, min: -100, max: 100, val: adj.saturation },
+    { key: 'vibrance', label: t.vibrance, min: -100, max: 100, val: adj.vibrance ?? 0 },
+    { key: 'hue', label: t.hueShift, min: -180, max: 180, val: adj.hue ?? 0 },
   ];
 
   return (
     <aside className="bg-[#151518] border-l border-white/[0.07] flex flex-col min-h-0 h-full">
       {/* Header + 4 CapCut Tabs */}
       <div className="px-3 pt-2.5 pb-2 border-b border-white/[0.07]">
-        <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="flex items-center justify-between gap-1.5 mb-2">
           <input
             type="text"
             value={selectedLayer.name}
@@ -294,8 +426,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 name: e.target.value,
               }))
             }
-            className="bg-transparent text-xs font-semibold text-zinc-100 focus:outline-none border-b border-transparent focus:border-[#00C2CB] pb-0.5 truncate flex-1"
+            className="bg-transparent text-xs font-semibold text-zinc-100 focus:outline-none border-b border-transparent focus:border-[#00C2CB] pb-0.5 truncate flex-1 min-w-0"
           />
+          <button
+            type="button"
+            onClick={onToggleAutoKeyframe}
+            title={t.autoKeyframe}
+            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+              autoKeyframe
+                ? 'bg-[#00C2CB]/20 text-[#00E5D1] border border-[#00C2CB]/60'
+                : 'bg-white/[0.06] text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Diamond className={`w-2.5 h-2.5 ${autoKeyframe ? 'fill-[#00E5D1]' : ''}`} />
+            <span>Auto</span>
+          </button>
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
@@ -344,7 +489,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
       {/* Tab Content */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4 min-h-0">
-        {/* BASIC TAB: Transform + Keyframe Diamonds + Text/Shape/Overlay Properties */}
+        {/* BASIC TAB */}
         {tab === 'basic' && (
           <>
             {selectedLayer.type === 'text' && (
@@ -587,27 +732,92 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {(selectedLayer.type === 'image' || selectedLayer.type === 'video') && (
-              <div className="grid grid-cols-2 gap-1 bg-[#101012] p-1 rounded-lg">
-                {(['cover', 'contain'] as const).map((fit) => (
-                  <button
-                    key={fit}
-                    type="button"
-                    onClick={() =>
-                      onUpdateLayer(selectedLayer.id, (l) =>
-                        l.type === 'image' || l.type === 'video'
-                          ? { ...l, fit }
-                          : l
-                      )
-                    }
-                    className={`py-1 rounded text-[11px] font-medium capitalize cursor-pointer ${
-                      selectedLayer.fit === fit
-                        ? 'bg-[#00C2CB] text-[#091214] font-bold'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {fit}
-                  </button>
-                ))}
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-1 bg-[#101012] p-1 rounded-lg">
+                  {(['cover', 'contain'] as const).map((fit) => (
+                    <button
+                      key={fit}
+                      type="button"
+                      onClick={() =>
+                        onUpdateLayer(selectedLayer.id, (l) =>
+                          l.type === 'image' || l.type === 'video'
+                            ? { ...l, fit }
+                            : l
+                        )
+                      }
+                      className={`py-1 rounded text-[11px] font-medium capitalize cursor-pointer ${
+                        selectedLayer.fit === fit
+                          ? 'bg-[#00C2CB] text-[#091214] font-bold'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {fit}
+                    </button>
+                  ))}
+                </div>
+
+                {selectedLayer.type === 'video' && (
+                  <div className="p-2.5 rounded-lg bg-[#1C1C21] border border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-300">
+                        {t.videoAudioVolume}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayer(selectedLayer.id, (l) =>
+                            l.type === 'video' ? { ...l, muted: !l.muted } : l
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {selectedLayer.muted ? (
+                          <VolumeX className="w-3 h-3 text-rose-400" />
+                        ) : (
+                          <Volume2 className="w-3 h-3 text-[#00E5D1]" />
+                        )}
+                        <span>{t.muteVideo}</span>
+                      </button>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={selectedLayer.volume}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, (l) =>
+                          l.type === 'video'
+                            ? { ...l, volume: Number(e.target.value) }
+                            : l
+                        )
+                      }
+                      className="w-full studio-slider"
+                    />
+                    <div>
+                      <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
+                        <span>{t.videoStartOffset}</span>
+                        <span className="font-mono-tabular text-[#00E5D1]">
+                          {(selectedLayer.mediaOffsetMs / 1000).toFixed(1)}s
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={30000}
+                        step={250}
+                        value={selectedLayer.mediaOffsetMs}
+                        onChange={(e) =>
+                          onUpdateLayer(selectedLayer.id, (l) =>
+                            l.type === 'video'
+                              ? { ...l, mediaOffsetMs: Number(e.target.value) }
+                              : l
+                          )
+                        }
+                        className="w-full studio-slider"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -709,76 +919,337 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </>
         )}
 
-        {/* COLOR TAB: Full CapCut Color Adjustment + LUT Presets */}
+        {/* PRO COLOR GRADING TAB */}
         {tab === 'color' && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#00E5D1]">
-                {t.colorAdjustTitle}
-              </span>
+          <div className="space-y-3.5">
+            {/* Pro Color Header Actions */}
+            <div className="flex items-center justify-between gap-1.5">
               <button
                 type="button"
-                onClick={() => updateColorAdjust({ ...DEFAULT_COLOR_ADJUST })}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-300 cursor-pointer"
+                onClick={onToggleCompareOriginal}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                  compareOriginal
+                    ? 'bg-amber-400/20 text-amber-300 border border-amber-400/50'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300'
+                }`}
+              >
+                <Eye className="w-3 h-3" />
+                <span>{t.compareOriginal}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onApplyColorToAll(adj, selectedLayer.colorFilter)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-300 cursor-pointer"
+              >
+                <CopyCheck className="w-3 h-3 text-[#00E5D1]" />
+                <span>{t.applyToAllClips}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateLayer(selectedLayer.id, (l) => ({
+                    ...l,
+                    colorFilter: 'none',
+                    colorAdjust: { ...DEFAULT_COLOR_ADJUST },
+                  }))
+                }
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-300 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>{t.resetColor}</span>
               </button>
             </div>
 
-            <div className="space-y-3">
-              {colorSliders.map((cs) => (
-                <div key={cs.key} className="space-y-1">
-                  <div className="flex justify-between text-xs text-zinc-300">
-                    <span>{cs.label}</span>
-                    <span className="font-mono-tabular text-[#00E5D1]">
-                      {cs.val > 0 && cs.min < 0 ? `+${cs.val}` : cs.val}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={cs.min}
-                    max={cs.max}
-                    value={cs.val}
-                    onChange={(e) =>
-                      updateColorAdjust({ [cs.key]: Number(e.target.value) })
-                    }
-                    className="w-full studio-slider"
-                  />
-                </div>
+            {/* 4 CapCut Pro Color Sub-Tabs */}
+            <div className="grid grid-cols-4 gap-1 bg-[#101012] p-1 rounded-lg">
+              {(
+                [
+                  { id: 'basic', label: t.colorSubBasic },
+                  { id: 'hsl', label: t.colorSubHsl },
+                  { id: 'tone', label: t.colorSubTone },
+                  { id: 'lut', label: t.colorSubLut },
+                ] as const
+              ).map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => setColorSubTab(sub.id)}
+                  className={`py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                    colorSubTab === sub.id
+                      ? 'bg-[#00C2CB] text-[#091214]'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {sub.label}
+                </button>
               ))}
             </div>
 
-            <div className="pt-3 border-t border-white/[0.07] space-y-2">
-              <label className="block text-xs font-semibold text-zinc-200">
-                {t.colorFilterTitle}
-              </label>
-              <div className="grid grid-cols-2 gap-1.5">
-                {COLOR_FILTERS.map((cf) => (
-                  <button
-                    key={cf.id}
-                    type="button"
-                    onClick={() =>
-                      onUpdateLayer(selectedLayer.id, (l) => ({
-                        ...l,
-                        colorFilter: cf.id,
-                      }))
-                    }
-                    className={`px-2.5 py-1.5 rounded text-[11px] font-medium text-left transition-colors cursor-pointer ${
-                      (selectedLayer.colorFilter || 'none') === cf.id
-                        ? 'bg-[#00C2CB] text-[#091214] font-bold'
-                        : 'bg-[#1C1C21] text-zinc-300 hover:bg-[#25252C]'
-                    }`}
-                  >
-                    {cf.label}
-                  </button>
-                ))}
+            {/* SUB 1: PRO BASIC ADJUSTMENT + 1-CLICK PRO GRADES */}
+            {colorSubTab === 'basic' && (
+              <div className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-medium text-zinc-400">
+                    {t.proColorPresets}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {PRO_COLOR_GRADES.map((pg) => (
+                      <button
+                        key={pg.id}
+                        type="button"
+                        onClick={() =>
+                          updateColorAdjust({ ...DEFAULT_COLOR_ADJUST, ...pg.patch })
+                        }
+                        className="px-2 py-1.5 rounded bg-[#1C1C21] hover:bg-[#25252C] border border-white/[0.06] hover:border-[#00C2CB]/50 text-[11px] font-medium text-zinc-200 text-left cursor-pointer"
+                      >
+                        {pg.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-2 border-t border-white/[0.07]">
+                  {basicColorSliders.map((cs) => (
+                    <div key={cs.key} className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-zinc-300">
+                        <span>{cs.label}</span>
+                        <span className="font-mono-tabular text-[#00E5D1]">
+                          {cs.val > 0 ? `+${cs.val}` : cs.val}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={cs.min}
+                        max={cs.max}
+                        value={cs.val}
+                        onChange={(e) =>
+                          updateColorAdjust({ [cs.key]: Number(e.target.value) })
+                        }
+                        className="w-full studio-slider"
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
+
+            {/* SUB 2: 7-CHANNEL PRO HSL MIXER */}
+            {colorSubTab === 'hsl' && (
+              <div className="space-y-3.5">
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  {t.hslChannelHint}
+                </p>
+
+                <div className="flex items-center justify-between gap-1 bg-[#101012] p-2 rounded-lg">
+                  {HSL_CHANNELS.map((ch) => {
+                    const chData = adj.hsl?.[ch.id];
+                    const hasEdit =
+                      chData && (chData.h !== 0 || chData.s !== 0 || chData.l !== 0);
+                    const selected = activeHsl === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => setActiveHsl(ch.id)}
+                        title={ch.label}
+                        className={`w-7 h-7 rounded-full flex items-center justify-center transition-transform cursor-pointer relative ${
+                          selected
+                            ? 'ring-2 ring-white scale-110'
+                            : 'opacity-75 hover:opacity-100'
+                        }`}
+                        style={{ backgroundColor: ch.dot }}
+                      >
+                        {hasEdit && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-white shadow" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="p-3 rounded-lg bg-[#1C1C21] border border-white/[0.06] space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-100 capitalize">
+                      {activeHsl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateHslChannel({ h: 0, s: 0, l: 0 })}
+                      className="text-[10px] text-[#00E5D1] hover:underline cursor-pointer"
+                    >
+                      {t.resetColor}
+                    </button>
+                  </div>
+
+                  {(
+                    [
+                      { key: 'h', label: t.hslHue, val: currentHsl.h },
+                      { key: 's', label: t.hslSat, val: currentHsl.s },
+                      { key: 'l', label: t.hslLum, val: currentHsl.l },
+                    ] as const
+                  ).map((row) => (
+                    <div key={row.key} className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-zinc-300">
+                        <span>{row.label}</span>
+                        <span className="font-mono-tabular text-[#00E5D1]">
+                          {row.val > 0 ? `+${row.val}` : row.val}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-50}
+                        max={50}
+                        value={row.val}
+                        onChange={(e) =>
+                          updateHslChannel({ [row.key]: Number(e.target.value) })
+                        }
+                        className="w-full studio-slider"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* SUB 3: SHARPEN, MATTE FADE, VIGNETTE, GRAIN & SPLIT TONING */}
+            {colorSubTab === 'tone' && (
+              <div className="space-y-3.5">
+                {(
+                  [
+                    { key: 'sharpen', label: t.sharpen, val: adj.sharpen ?? 0 },
+                    { key: 'fade', label: t.fade, val: adj.fade },
+                    { key: 'vignette', label: t.vignette, val: adj.vignette },
+                    { key: 'grain', label: t.grain, val: adj.grain ?? 0 },
+                  ] as const
+                ).map((item) => (
+                  <div key={item.key} className="space-y-1">
+                    <div className="flex justify-between text-[11px] text-zinc-300">
+                      <span>{item.label}</span>
+                      <span className="font-mono-tabular text-[#00E5D1]">
+                        {item.val}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={item.val}
+                      onChange={(e) =>
+                        updateColorAdjust({ [item.key]: Number(e.target.value) })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                ))}
+
+                {/* Split Toning */}
+                <div className="pt-2 border-t border-white/[0.07] space-y-3">
+                  <div className="p-2.5 rounded-lg bg-[#1C1C21] border border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-zinc-200">
+                        {t.shadowTint}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-mono-tabular text-[#00E5D1]">
+                          {adj.shadowTintStrength ?? 0}%
+                        </span>
+                        <input
+                          type="color"
+                          value={adj.shadowTintColor || '#0f2d4a'}
+                          onChange={(e) =>
+                            updateColorAdjust({ shadowTintColor: e.target.value })
+                          }
+                          className="w-6 h-5 rounded bg-transparent border border-white/[0.15] cursor-pointer"
+                        />
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={adj.shadowTintStrength ?? 0}
+                      onChange={(e) =>
+                        updateColorAdjust({
+                          shadowTintStrength: Number(e.target.value),
+                        })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#1C1C21] border border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-zinc-200">
+                        {t.highlightTint}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-mono-tabular text-[#00E5D1]">
+                          {adj.highlightTintStrength ?? 0}%
+                        </span>
+                        <input
+                          type="color"
+                          value={adj.highlightTintColor || '#ffd29d'}
+                          onChange={(e) =>
+                            updateColorAdjust({
+                              highlightTintColor: e.target.value,
+                            })
+                          }
+                          className="w-6 h-5 rounded bg-transparent border border-white/[0.15] cursor-pointer"
+                        />
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={adj.highlightTintStrength ?? 0}
+                      onChange={(e) =>
+                        updateColorAdjust({
+                          highlightTintStrength: Number(e.target.value),
+                        })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* SUB 4: LUT FILTER PRESETS */}
+            {colorSubTab === 'lut' && (
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-zinc-200">
+                  {t.colorFilterTitle}
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {COLOR_FILTERS.map((cf) => (
+                    <button
+                      key={cf.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateLayer(selectedLayer.id, (l) => ({
+                          ...l,
+                          colorFilter: cf.id,
+                        }))
+                      }
+                      className={`px-2.5 py-2 rounded text-[11px] font-medium text-left transition-colors cursor-pointer ${
+                        (selectedLayer.colorFilter || 'none') === cf.id
+                          ? 'bg-[#00C2CB] text-[#091214] font-bold'
+                          : 'bg-[#1C1C21] text-zinc-300 hover:bg-[#25252C]'
+                      }`}
+                    >
+                      {cf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* ANIMATE TAB: CapCut In/Out + 1-Click Keyframes + Speed Graph */}
+        {/* ANIMATE TAB: CapCut In/Out + Pro Keyframe Presets + Keyframe Editor + Speed Graph */}
         {tab === 'animate' && (
           <div className="space-y-4">
             <div className="p-3 rounded-lg bg-[#1C1C21] border border-white/[0.06] space-y-2.5">
@@ -859,8 +1330,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <div className="text-[11px] font-medium text-zinc-400">
-                {t.keyframePresetsTitle}
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-zinc-400">
+                  {t.keyframePresetsTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onClearLayerKeyframes(selectedLayer.id)}
+                  className="text-[10px] text-rose-400 hover:underline cursor-pointer"
+                >
+                  {t.clearKeyframes}
+                </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 {(
@@ -869,6 +1349,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     { id: 'zoomOut', label: 'Zoom Out' },
                     { id: 'slideReveal', label: 'Slide Reveal' },
                     { id: 'spinPop', label: 'Spin Pop' },
+                    { id: 'whipPan', label: 'Whip Pan' },
+                    { id: 'focusPull', label: 'Focus Pull (Blur)' },
                   ] as const
                 ).map((kp) => (
                   <button
@@ -885,28 +1367,59 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             <div className="pt-3 border-t border-white/[0.07] space-y-3">
               <div className="grid grid-cols-3 gap-1">
-                {(['x', 'y', 'scale', 'rotation', 'opacity'] as AnimatableProperty[]).map(
-                  (prop) => {
-                    const count = selectedLayer.keyframes[prop]?.length || 0;
-                    return (
-                      <button
-                        key={prop}
-                        type="button"
-                        onClick={() => setGraphProp(prop)}
-                        className={`px-2 py-1 rounded text-[11px] font-medium flex items-center justify-between cursor-pointer ${
-                          graphProp === prop
-                            ? 'bg-[#00C2CB] text-[#091214] font-bold'
-                            : 'bg-[#1C1C21] text-zinc-300 hover:bg-[#25252C]'
-                        }`}
-                      >
-                        <span className="capitalize">{prop}</span>
-                        <span className="font-mono-tabular text-[10px]">
-                          {count}
-                        </span>
-                      </button>
-                    );
-                  }
-                )}
+                {(
+                  ['x', 'y', 'scale', 'rotation', 'opacity', 'blur'] as AnimatableProperty[]
+                ).map((prop) => {
+                  const count = selectedLayer.keyframes[prop]?.length || 0;
+                  return (
+                    <button
+                      key={prop}
+                      type="button"
+                      onClick={() => setGraphProp(prop)}
+                      className={`px-2 py-1 rounded text-[11px] font-medium flex items-center justify-between cursor-pointer ${
+                        graphProp === prop
+                          ? 'bg-[#00C2CB] text-[#091214] font-bold'
+                          : 'bg-[#1C1C21] text-zinc-300 hover:bg-[#25252C]'
+                      }`}
+                    >
+                      <span className="capitalize">{prop}</span>
+                      <span className="font-mono-tabular text-[10px]">
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active Keyframe Inspector at Playhead */}
+              <div className="p-2.5 rounded-lg bg-[#101012] border border-white/[0.07] flex items-center justify-between gap-2">
+                <div className="text-[11px] text-zinc-300">
+                  <span className="capitalize font-semibold text-[#00E5D1]">
+                    {graphProp}
+                  </span>{' '}
+                  {nearKf ? (
+                    <span className="font-mono-tabular text-zinc-400">
+                      @ {(nearKf.timeMs / 1000).toFixed(2)}s ={' '}
+                      {Math.round(nearKf.value)}
+                    </span>
+                  ) : (
+                    <span className="font-mono-tabular text-zinc-500">
+                      @ {(localTimeMs / 1000).toFixed(2)}s
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onToggleKeyframe(selectedLayer.id, graphProp)}
+                  className={`px-2 py-1 rounded text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                    nearKf
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-[#00C2CB] text-[#091214]'
+                  }`}
+                >
+                  <Diamond className="w-2.5 h-2.5 fill-current" />
+                  <span>{nearKf ? t.delete : '+ ◆'}</span>
+                </button>
               </div>
 
               {activeSegIndex >= 0 ? (

@@ -42,7 +42,13 @@ export interface Keyframe {
   easing: CubicBezierCurve;
 }
 
-export type AnimatableProperty = 'x' | 'y' | 'scale' | 'rotation' | 'opacity';
+export type AnimatableProperty =
+  | 'x'
+  | 'y'
+  | 'scale'
+  | 'rotation'
+  | 'opacity'
+  | 'blur';
 
 export type BlendMode =
   | 'source-over'
@@ -101,31 +107,85 @@ export type ColorFilterPreset =
   | 'cyberCool'
   | 'roseVintage';
 
+export type HslChannelId =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'cyan'
+  | 'blue'
+  | 'purple';
+
+export interface HslShift {
+  /** -50 to +50 */
+  h: number;
+  /** -50 to +50 */
+  s: number;
+  /** -50 to +50 */
+  l: number;
+}
+
 export interface ColorAdjustment {
+  /** -50 to +50 (default 0) */
+  exposure?: number;
   /** -50 to +50 (default 0) */
   brightness: number;
   /** -50 to +50 (default 0) */
   contrast: number;
+  /** -50 to +50 (default 0) */
+  highlights?: number;
+  /** -50 to +50 (default 0) */
+  shadows?: number;
   /** -100 to +100 (default 0) */
   saturation: number;
+  /** -100 to +100 (default 0) */
+  vibrance?: number;
   /** -50 (cool) to +50 (warm) */
   temperature: number;
   /** -50 (green) to +50 (magenta) */
   tint: number;
+  /** -180 to +180 (default 0) */
+  hue?: number;
+  /** 0 to 100 (default 0) */
+  sharpen?: number;
   /** 0 to 100 matte fade */
   fade: number;
   /** 0 to 100 edge vignette */
   vignette: number;
+  /** 0 to 100 film grain */
+  grain?: number;
+  /** Split toning shadow color */
+  shadowTintColor?: string;
+  /** 0 to 100 */
+  shadowTintStrength?: number;
+  /** Split toning highlight color */
+  highlightTintColor?: string;
+  /** 0 to 100 */
+  highlightTintStrength?: number;
+  /** Per-channel HSL mixer */
+  hsl?: Partial<Record<HslChannelId, HslShift>>;
 }
 
 export const DEFAULT_COLOR_ADJUST: ColorAdjustment = {
+  exposure: 0,
   brightness: 0,
   contrast: 0,
+  highlights: 0,
+  shadows: 0,
   saturation: 0,
+  vibrance: 0,
   temperature: 0,
   tint: 0,
+  hue: 0,
+  sharpen: 0,
   fade: 0,
   vignette: 0,
+  grain: 0,
+  shadowTintColor: '#0f2d4a',
+  shadowTintStrength: 0,
+  highlightTintColor: '#ffd29d',
+  highlightTintStrength: 0,
+  hsl: {},
 };
 
 export type EffectType =
@@ -168,6 +228,8 @@ export interface LayerTransform {
   rotation: number;
   /** Percentage (0 - 100) */
   opacity: number;
+  /** Gaussian blur px (0 - 40) */
+  blur?: number;
 }
 
 export type LayerKeyframes = Partial<Record<AnimatableProperty, Keyframe[]>>;
@@ -286,6 +348,8 @@ export interface AudioTrack {
   isSfx?: boolean;
   startTimeMs: number;
   durationMs: number;
+  /** Offset into the source audio (useful for trimming phone songs to chorus) */
+  mediaOffsetMs?: number;
   volume: number;
   fadeInMs?: number;
   fadeOutMs?: number;

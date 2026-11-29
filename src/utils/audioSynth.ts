@@ -600,10 +600,17 @@ export class AudioPlaybackController {
         const delaySec = (track.startTimeMs - playheadMs) / 1000;
         const durSec = track.durationMs / 1000;
         const startT = now + delaySec;
+        const mediaOffsetSec = Math.max(
+          0,
+          ((track.mediaOffsetMs || 0) / 1000) % Math.max(0.1, buffer.duration)
+        );
 
         if (fadeInSec > 0.02) {
           gain.gain.setValueAtTime(0.001, startT);
-          gain.gain.linearRampToValueAtTime(targetVol, startT + Math.min(durSec * 0.45, fadeInSec));
+          gain.gain.linearRampToValueAtTime(
+            targetVol,
+            startT + Math.min(durSec * 0.45, fadeInSec)
+          );
         } else {
           gain.gain.setValueAtTime(targetVol, startT);
         }
@@ -616,10 +623,12 @@ export class AudioPlaybackController {
 
         source.connect(gain);
         gain.connect(ctx.destination);
-        source.start(startT, 0, durSec);
+        source.start(startT, mediaOffsetSec, durSec);
       } else {
+        const mediaOffsetSec = (track.mediaOffsetMs || 0) / 1000;
         const offsetSec =
-          ((playheadMs - track.startTimeMs) / 1000) % buffer.duration;
+          (mediaOffsetSec + (playheadMs - track.startTimeMs) / 1000) %
+          Math.max(0.1, buffer.duration);
         const remainingSec = (endMs - playheadMs) / 1000;
         gain.gain.setValueAtTime(targetVol, now);
 
@@ -636,5 +645,36 @@ export class AudioPlaybackController {
 
       this.activeSources.push(source);
     }
+  }
+}
+
+export async function decodePhoneAudioFile(
+  file: File,
+  objectUrl: string
+): Promise<{ durationMs: number; waveform: number[] }> {
+  try {
+    const arr = await file.arrayBuffer();
+    const ctx = new AudioContext();
+    const decoded = await ctx.decodeAudioData(arr);
+    const peaks = extractWaveformPeaks(decoded, 96);
+    const durMs = Math.max(1000, Math.round(decoded.duration * 1000));
+    void ctx.close();
+    return { durationMs: durMs, waveform: peaks };
+  } catch {
+    // Fallback metadata read via HTMLAudioElement for exotic mobile audio containers
+    const durMs = await new Promise<number>((resolve) => {
+      const audio = document.createElement('audio');
+      audio.preload = 'metadata';
+      audio.onloadedmetadata = () => {
+        const d = Number.isFinite(audio.duration) ? audio.duration * 1000 : 12000;
+        resolve(Math.max(1500, Math.round(d)));
+      };
+      audio.onerror = () => resolve(12000);
+      audio.src = objectUrl;
+    });
+    const fallbackPeaks = Array.from({ length: 96 }, (_, i) =>
+      0.28 + 0.55 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.17))
+    );
+    return { durationMs: durMs, waveform: fallbackPeaks };
   }
 }

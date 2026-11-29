@@ -19,6 +19,11 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
+  Smartphone,
+  Play,
+  GripVertical,
+  Film,
+  Diamond,
 } from 'lucide-react';
 import { BUILTIN_BACKDROPS } from '../data/templates';
 import {
@@ -52,7 +57,9 @@ interface CapCutLeftPanelProps {
   layers: Layer[];
   selectedLayerId: string | null;
   onSelectLayer: (id: string) => void;
+  onPlayFromLayer: (layer: Layer) => void;
   onAddUploadMedia: (files: FileList) => void;
+  onAddPhoneAudio: (files: FileList) => void;
   onAddBackdropImage: (src: string, name: string) => void;
   onAddSynthAudio: (presetId: MusicPresetId) => void;
   onAddSfx: (sfxId: SfxPresetId) => void;
@@ -68,6 +75,7 @@ interface CapCutLeftPanelProps {
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
   onMoveLayer: (id: string, dir: 'up' | 'down') => void;
+  onReorderLayer: (fromId: string, toId: string) => void;
 }
 
 const EFFECT_CARDS: {
@@ -107,12 +115,22 @@ const FILTER_CARDS: {
   { id: 'noir', label: 'Moody Noir', swatch: 'from-zinc-300 to-zinc-950' },
 ];
 
+const LAYER_ACCENT: Record<Layer['type'], string> = {
+  image: 'bg-sky-400',
+  video: 'bg-[#00E5D1]',
+  text: 'bg-amber-400',
+  shape: 'bg-rose-400',
+  overlay: 'bg-indigo-400',
+};
+
 export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
   lang,
   layers,
   selectedLayerId,
   onSelectLayer,
+  onPlayFromLayer,
   onAddUploadMedia,
+  onAddPhoneAudio,
   onAddBackdropImage,
   onAddSynthAudio,
   onAddSfx,
@@ -126,36 +144,52 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
   onDuplicateLayer,
   onDeleteLayer,
   onMoveLayer,
+  onReorderLayer,
 }) => {
   const t = TRANSLATIONS[lang];
   const [rail, setRail] = useState<CapCutRailTab>('media');
   const [audioSub, setAudioSub] = useState<'music' | 'sfx'>('music');
-  const uploadRef = useRef<HTMLInputElement>(null);
+  const [layerFilter, setLayerFilter] = useState<'all' | 'media' | 'text' | 'fx'>('all');
+  const [dragLayerId, setDragLayerId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
 
-  const railItems: { id: CapCutRailTab; label: string; Icon: React.ElementType }[] = [
+  const uploadRef = useRef<HTMLInputElement>(null);
+  const audioUploadRef = useRef<HTMLInputElement>(null);
+
+  const railItems: { id: CapCutRailTab; label: string; Icon: React.ElementType; badge?: number }[] = [
     { id: 'media', label: t.railMedia, Icon: FolderOpen },
     { id: 'audio', label: t.railAudio, Icon: Music },
     { id: 'text', label: t.railText, Icon: Type },
     { id: 'effects', label: t.railEffects, Icon: Sparkles },
     { id: 'filters', label: t.railFilters, Icon: Palette },
     { id: 'overlays', label: t.railStickers, Icon: Sticker },
-    { id: 'layers', label: t.railLayers, Icon: Layers },
+    { id: 'layers', label: t.railLayers, Icon: Layers, badge: layers.length },
   ];
 
-  const displayLayers = [...layers].reverse();
+  const displayLayers = [...layers]
+    .reverse()
+    .filter((l) => {
+      if (layerFilter === 'media') return l.type === 'image' || l.type === 'video';
+      if (layerFilter === 'text') return l.type === 'text';
+      if (layerFilter === 'fx') return l.type === 'overlay' || l.type === 'shape';
+      return true;
+    });
+
+  const countLayerKeyframes = (layer: Layer) =>
+    Object.values(layer.keyframes).reduce((sum, arr) => sum + (arr?.length || 0), 0);
 
   return (
     <aside className="bg-[#151518] border-r border-white/[0.07] flex min-h-0 h-full overflow-hidden">
       {/* CapCut Far-Left Vertical Icon Rail */}
       <div className="w-[62px] bg-[#121215] border-r border-white/[0.06] py-2 flex flex-col items-center gap-1 shrink-0 overflow-y-auto">
-        {railItems.map(({ id, label, Icon }) => {
+        {railItems.map(({ id, label, Icon, badge }) => {
           const active = rail === id;
           return (
             <button
               key={id}
               type="button"
               onClick={() => setRail(id)}
-              className={`w-[52px] py-2 px-1 rounded-lg flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              className={`w-[52px] py-2 px-1 rounded-lg flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer relative ${
                 active
                   ? 'bg-[#00C2CB]/15 text-[#00E5D1]'
                   : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
@@ -165,6 +199,11 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
               <span className="text-[10px] font-medium leading-tight truncate max-w-full">
                 {label}
               </span>
+              {badge !== undefined && badge > 0 && (
+                <span className="absolute top-1 right-1 text-[9px] font-mono-tabular px-1 rounded bg-white/[0.1] text-zinc-200 leading-tight">
+                  {badge}
+                </span>
+              )}
             </button>
           );
         })}
@@ -177,9 +216,26 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
             {railItems.find((r) => r.id === rail)?.label}
           </span>
           {rail === 'layers' && (
-            <span className="text-[11px] font-mono-tabular text-zinc-500">
-              {layers.length}
-            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onAddTextWithStyle('clean')}
+                title={t.addText}
+                className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-200 inline-flex items-center gap-0.5 cursor-pointer"
+              >
+                <Plus className="w-2.5 h-2.5 text-[#00E5D1]" />
+                <span>T</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddOverlay('bokeh')}
+                title={t.addOverlay}
+                className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-200 inline-flex items-center gap-0.5 cursor-pointer"
+              >
+                <Plus className="w-2.5 h-2.5 text-[#00E5D1]" />
+                <span>FX</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -200,7 +256,7 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
               <input
                 ref={uploadRef}
                 type="file"
-                accept="image/*,video/*,audio/*"
+                accept="image/*,video/*,audio/*,.mp3,.m4a,.wav,.aac,.ogg"
                 multiple
                 onChange={(e) => {
                   if (e.target.files?.length) onAddUploadMedia(e.target.files);
@@ -237,9 +293,38 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
             </>
           )}
 
-          {/* AUDIO & SFX */}
+          {/* AUDIO & PHONE MUSIC IMPORT & SFX */}
           {rail === 'audio' && (
             <>
+              <button
+                type="button"
+                onClick={() => audioUploadRef.current?.click()}
+                className="w-full py-3 px-3 rounded-xl border border-dashed border-[#00C2CB]/55 bg-[#00C2CB]/[0.08] hover:bg-[#00C2CB]/[0.15] flex items-center gap-2.5 transition-colors cursor-pointer"
+              >
+                <div className="w-8 h-8 rounded-lg bg-[#00C2CB] text-[#091214] flex items-center justify-center shrink-0">
+                  <Smartphone className="w-4 h-4" />
+                </div>
+                <div className="text-left min-w-0">
+                  <div className="text-[11px] font-bold text-zinc-100 truncate">
+                    {t.importPhoneMusic}
+                  </div>
+                  <div className="text-[10px] text-zinc-400 truncate">
+                    {t.importPhoneMusicHint}
+                  </div>
+                </div>
+              </button>
+              <input
+                ref={audioUploadRef}
+                type="file"
+                accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.opus"
+                multiple
+                onChange={(e) => {
+                  if (e.target.files?.length) onAddPhoneAudio(e.target.files);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+
               <div className="grid grid-cols-2 gap-1 bg-[#101012] p-1 rounded-lg">
                 <button
                   type="button"
@@ -460,9 +545,34 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
             </div>
           )}
 
-          {/* LAYER STACK */}
+          {/* PRO LAYER STACK */}
           {rail === 'layers' && (
-            <div className="space-y-1.5">
+            <div className="space-y-2.5">
+              {/* Filter Tabs */}
+              <div className="grid grid-cols-4 gap-1 bg-[#101012] p-0.5 rounded-md">
+                {(
+                  [
+                    { id: 'all', label: t.filterAll },
+                    { id: 'media', label: t.filterMedia },
+                    { id: 'text', label: t.filterText },
+                    { id: 'fx', label: t.filterFx },
+                  ] as const
+                ).map((tabItem) => (
+                  <button
+                    key={tabItem.id}
+                    type="button"
+                    onClick={() => setLayerFilter(tabItem.id)}
+                    className={`py-1 rounded text-[10px] font-medium cursor-pointer ${
+                      layerFilter === tabItem.id
+                        ? 'bg-[#00C2CB] text-[#091214] font-bold'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {tabItem.label}
+                  </button>
+                ))}
+              </div>
+
               {displayLayers.length === 0 ? (
                 <div className="py-10 px-2 text-center">
                   <p className="text-xs font-medium text-zinc-400">
@@ -473,110 +583,227 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
                   </p>
                 </div>
               ) : (
-                displayLayers.map((layer) => {
-                  const isSelected = layer.id === selectedLayerId;
-                  return (
-                    <div
-                      key={layer.id}
-                      onClick={() => onSelectLayer(layer.id)}
-                      className={`rounded-lg px-2.5 py-2 border transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#00C2CB]/12 border-[#00C2CB]/50'
-                          : 'bg-[#1C1C21] border-transparent hover:border-white/[0.08]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="text-xs font-medium text-zinc-200 truncate">
-                          {layer.name}
-                        </span>
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleVisible(layer.id);
-                            }}
-                            className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
-                          >
-                            {layer.visible ? (
-                              <Eye className="w-3.5 h-3.5" />
-                            ) : (
-                              <EyeOff className="w-3.5 h-3.5 text-zinc-600" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleLock(layer.id);
-                            }}
-                            className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
-                          >
-                            {layer.locked ? (
-                              <Lock className="w-3.5 h-3.5 text-amber-400" />
-                            ) : (
-                              <Unlock className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        </div>
-                      </div>
+                <div className="space-y-1.5">
+                  {displayLayers.map((layer) => {
+                    const isSelected = layer.id === selectedLayerId;
+                    const kfTotal = countLayerKeyframes(layer);
+                    const fxTotal = layer.effects.filter((e) => e.enabled).length;
+                    const isDropTarget = dragOverId === layer.id && dragLayerId !== layer.id;
 
-                      {isSelected && (
-                        <div className="mt-2 pt-1.5 border-t border-white/[0.06] flex items-center justify-between">
-                          <span className="text-[10px] font-mono-tabular text-zinc-400">
-                            {(layer.startTimeMs / 1000).toFixed(1)}s –{' '}
-                            {((layer.startTimeMs + layer.durationMs) / 1000).toFixed(
-                              1
+                    return (
+                      <div
+                        key={layer.id}
+                        draggable
+                        onDragStart={(e) => {
+                          setDragLayerId(layer.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (dragLayerId && dragLayerId !== layer.id) {
+                            setDragOverId(layer.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverId === layer.id) setDragOverId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragLayerId && dragLayerId !== layer.id) {
+                            onReorderLayer(dragLayerId, layer.id);
+                          }
+                          setDragLayerId(null);
+                          setDragOverId(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragLayerId(null);
+                          setDragOverId(null);
+                        }}
+                        onClick={() => onSelectLayer(layer.id)}
+                        className={`group relative rounded-lg overflow-hidden border transition-all cursor-pointer ${
+                          isDropTarget
+                            ? 'border-[#00E5D1] bg-[#00C2CB]/20'
+                            : isSelected
+                              ? 'bg-[#1F2429] border-[#00C2CB]/65 shadow-sm shadow-[#00C2CB]/10'
+                              : 'bg-[#1B1B20] border-white/[0.06] hover:border-white/[0.14]'
+                        } ${!layer.visible ? 'opacity-55' : ''}`}
+                      >
+                        {/* Left Color Type Accent Strip */}
+                        <div
+                          className={`absolute left-0 top-0 bottom-0 w-1 ${LAYER_ACCENT[layer.type]}`}
+                        />
+
+                        <div className="pl-2.5 pr-2 py-2 flex items-center gap-2">
+                          <GripVertical className="w-3.5 h-3.5 text-zinc-600 group-hover:text-zinc-400 shrink-0 cursor-grab" />
+
+                          {/* Layer Thumbnail Preview */}
+                          <div className="w-8 h-8 rounded bg-[#101012] border border-white/[0.08] shrink-0 overflow-hidden flex items-center justify-center">
+                            {layer.type === 'image' ? (
+                              <img
+                                src={layer.src}
+                                alt={layer.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : layer.type === 'video' ? (
+                              <Film className="w-4 h-4 text-[#00E5D1]" />
+                            ) : layer.type === 'text' ? (
+                              <span
+                                style={{ color: layer.color }}
+                                className="text-xs font-bold"
+                              >
+                                T
+                              </span>
+                            ) : layer.type === 'shape' ? (
+                              <div
+                                style={{ backgroundColor: layer.fillColor }}
+                                className="w-4 h-4 rounded-sm border border-white/25"
+                              />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
                             )}
-                            s
-                          </span>
-                          <div className="flex items-center gap-0.5">
+                          </div>
+
+                          {/* Layer Title & Badges */}
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-semibold text-zinc-100 truncate">
+                                {layer.name}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 mt-0.5 text-[9px] font-mono-tabular text-zinc-400">
+                              <span>
+                                {(layer.startTimeMs / 1000).toFixed(1)}s–
+                                {((layer.startTimeMs + layer.durationMs) / 1000).toFixed(1)}s
+                              </span>
+                              <span>· {Math.round(layer.transform.opacity)}%</span>
+                              {kfTotal > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-[#00E5D1]">
+                                  <Diamond className="w-2.5 h-2.5 fill-current" />
+                                  {kfTotal}
+                                </span>
+                              )}
+                              {fxTotal > 0 && (
+                                <span className="text-amber-300">
+                                  FX:{fxTotal}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Right Quick Controls */}
+                          <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onMoveLayer(layer.id, 'up');
+                                onPlayFromLayer(layer);
                               }}
-                              className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                              title={t.playFromClip}
+                              className="p-1 rounded text-zinc-400 hover:text-[#00E5D1] hover:bg-white/[0.06] cursor-pointer"
                             >
-                              <ArrowUp className="w-3 h-3" />
+                              <Play className="w-3 h-3" />
                             </button>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onMoveLayer(layer.id, 'down');
+                                onToggleVisible(layer.id);
                               }}
-                              className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                              title={layer.visible ? t.hide : t.show}
+                              className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
                             >
-                              <ArrowDown className="w-3 h-3" />
+                              {layer.visible ? (
+                                <Eye className="w-3 h-3" />
+                              ) : (
+                                <EyeOff className="w-3 h-3 text-zinc-600" />
+                              )}
                             </button>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onDuplicateLayer(layer.id);
+                                onToggleLock(layer.id);
                               }}
-                              className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                              title={layer.locked ? t.unlock : t.lock}
+                              className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
                             >
-                              <Copy className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteLayer(layer.id);
-                              }}
-                              className="p-1 text-zinc-400 hover:text-rose-400 cursor-pointer"
-                            >
-                              <Trash2 className="w-3 h-3" />
+                              {layer.locked ? (
+                                <Lock className="w-3 h-3 text-amber-400" />
+                              ) : (
+                                <Unlock className="w-3 h-3" />
+                              )}
                             </button>
                           </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })
+
+                        {/* Selected Action Strip */}
+                        {isSelected && (
+                          <div className="px-2.5 py-1.5 bg-[#131519] border-t border-white/[0.06] flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPlayFromLayer(layer);
+                              }}
+                              className="px-2 py-0.5 rounded bg-[#00C2CB]/15 hover:bg-[#00C2CB]/30 text-[#00E5D1] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Play className="w-2.5 h-2.5 fill-current" />
+                              <span>{t.playFromHere}</span>
+                            </button>
+
+                            <div className="flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onMoveLayer(layer.id, 'up');
+                                }}
+                                title={t.moveUp}
+                                className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onMoveLayer(layer.id, 'down');
+                                }}
+                                title={t.moveDown}
+                                className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDuplicateLayer(layer.id);
+                                }}
+                                title={t.duplicate}
+                                className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteLayer(layer.id);
+                                }}
+                                title={t.delete}
+                                className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}

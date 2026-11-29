@@ -52,6 +52,7 @@ export async function renderAndExportVideo(
     src: AudioBufferSourceNode;
     gain: GainNode;
     startOffset: number;
+    mediaOffsetSec: number;
     dur: number;
     targetVol: number;
     fadeInSec: number;
@@ -72,6 +73,10 @@ export async function renderAndExportVideo(
       src,
       gain,
       startOffset: track.startTimeMs / 1000,
+      mediaOffsetSec: Math.max(
+        0,
+        ((track.mediaOffsetMs || 0) / 1000) % Math.max(0.1, buffer.duration)
+      ),
       dur: track.durationMs / 1000,
       targetVol,
       fadeInSec: (track.fadeInMs || 0) / 1000,
@@ -148,7 +153,7 @@ export async function renderAndExportVideo(
         n.gain.gain.setValueAtTime(n.targetVol, outStart);
         n.gain.gain.linearRampToValueAtTime(0.0001, startT + n.dur);
       }
-      n.src.start(startT, 0, n.dur);
+      n.src.start(startT, n.mediaOffsetSec, n.dur);
     });
 
     const startWall = performance.now();
@@ -167,7 +172,10 @@ export async function renderAndExportVideo(
 
       ctx.save();
       ctx.scale(options.resolutionScale, options.resolutionScale);
-      renderProjectFrame(ctx, project, targetTimeMs, { showGizmo: false });
+      renderProjectFrame(ctx, project, targetTimeMs, {
+        showGizmo: false,
+        isExport: true,
+      });
       ctx.restore();
 
       frameIndex = Math.min(

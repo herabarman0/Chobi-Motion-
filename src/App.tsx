@@ -16,6 +16,7 @@ import {
   AnimatableProperty,
   AspectRatioId,
   AudioTrack,
+  ColorAdjustment,
   ColorFilterPreset,
   CubicBezierCurve,
   EffectType,
@@ -38,7 +39,7 @@ import {
   AudioPlaybackController,
   createSfxAudioTrack,
   createSynthAudioTrack,
-  extractWaveformPeaks,
+  decodePhoneAudioFile,
 } from './utils/audioSynth';
 import { EASING_PRESETS } from './utils/easing';
 import { TRANSLATIONS } from './utils/i18n';
@@ -65,6 +66,21 @@ function createBlankProject(lang: Language): Project {
   };
 }
 
+function isAudioFile(file: File): boolean {
+  if (file.type.startsWith('audio/')) return true;
+  return /\.(mp3|m4a|wav|aac|ogg|flac|opus|wma)$/i.test(file.name);
+}
+
+function isVideoFile(file: File): boolean {
+  if (file.type.startsWith('video/')) return true;
+  return /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+}
+
+function isImageFile(file: File): boolean {
+  if (file.type.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name);
+}
+
 export default function App() {
   const [lang, setLang] = useState<Language>('bn');
   const [project, setProject] = useState<Project>(() => createBlankProject('bn'));
@@ -77,6 +93,10 @@ export default function App() {
 
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [beatGridEnabled, setBeatGridEnabled] = useState(true);
+  const [autoKeyframe, setAutoKeyframe] = useState(false);
+  const [loopSelectedClip, setLoopSelectedClip] = useState(false);
+  const [compareOriginal, setCompareOriginal] = useState(false);
+
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
   const [mobilePanel, setMobilePanel] = useState<'canvas' | 'layers' | 'inspector'>(
     'canvas'
@@ -101,9 +121,7 @@ export default function App() {
     STATUS_TEMPLATES[0].buildProject('bn').then((tplProject) => {
       if (!active) return;
       setProject(tplProject);
-      setSelectedLayerId(
-        tplProject.layers[0]?.id || null
-      );
+      setSelectedLayerId(tplProject.layers[0]?.id || null);
     });
     return () => {
       active = false;
@@ -144,6 +162,9 @@ export default function App() {
     });
   }, [project]);
 
+  const selectedLayer =
+    project.layers.find((l) => l.id === selectedLayerId) || null;
+
   useEffect(() => {
     if (!audioCtrlRef.current) {
       audioCtrlRef.current = new AudioPlaybackController();
@@ -155,7 +176,24 @@ export default function App() {
       return;
     }
 
-    void audioCtrl.startAt(project.audioTracks, playheadRef.current);
+    const loopStart =
+      loopSelectedClip && selectedLayer ? selectedLayer.startTimeMs : 0;
+    const loopEnd =
+      loopSelectedClip && selectedLayer
+        ? Math.min(
+            project.durationMs,
+            selectedLayer.startTimeMs + selectedLayer.durationMs
+          )
+        : project.durationMs;
+
+    let startPos = playheadRef.current;
+    if (startPos < loopStart || startPos >= loopEnd) {
+      startPos = loopStart;
+      playheadRef.current = loopStart;
+      setPlayheadMs(loopStart);
+    }
+
+    void audioCtrl.startAt(project.audioTracks, startPos);
 
     let raf = 0;
     let lastTime = performance.now();
@@ -165,9 +203,9 @@ export default function App() {
       lastTime = now;
       setPlayheadMs((prev) => {
         const next = prev + dt;
-        if (next >= project.durationMs) {
-          void audioCtrl.startAt(project.audioTracks, 0);
-          return 0;
+        if (next >= loopEnd) {
+          void audioCtrl.startAt(project.audioTracks, loopStart);
+          return loopStart;
         }
         return next;
       });
@@ -179,7 +217,15 @@ export default function App() {
       cancelAnimationFrame(raf);
       audioCtrl.stopAll();
     };
-  }, [isPlaying, project.audioTracks, project.durationMs]);
+  }, [
+    isPlaying,
+    project.audioTracks,
+    project.durationMs,
+    loopSelectedClip,
+    selectedLayer?.id,
+    selectedLayer?.startTimeMs,
+    selectedLayer?.durationMs,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -205,6 +251,36 @@ export default function App() {
   const handleSeek = (ms: number) => {
     setIsPlaying(false);
     setPlayheadMs(Math.max(0, Math.min(project.durationMs, ms)));
+  };
+
+  const handlePlayFrom = (ms: number) => {
+    const clamped = Math.max(0, Math.min(project.durationMs - 50, ms));
+    playheadRef.current = clamped;
+    setPlayheadMs(clamped);
+    if (isPlaying) {
+      void audioCtrlRef.current?.startAt(project.audioTracks, clamped);
+    } else {
+      setIsPlaying(true);
+    }
+  };
+
+  const handleSelectLayerAndFocus = (id: string | null) => {
+    setSelectedLayerId(id);
+    if (!id) return;
+    const target = project.layers.find((l) => l.id === id);
+    if (
+      target &&
+      (playheadRef.current < target.startTimeMs ||
+        playheadRef.current > target.startTimeMs + target.durationMs)
+    ) {
+      setIsPlaying(false);
+      setPlayheadMs(target.startTimeMs);
+    }
+  };
+
+  const handlePlayFromLayer = (layer: Layer) => {
+    setSelectedLayerId(layer.id);
+    handlePlayFrom(layer.startTimeMs);
   };
 
   const handleLoadProject = (nextProj: Project) => {
@@ -260,7 +336,7 @@ export default function App() {
       durationMs: project.durationMs,
       blendMode: 'source-over',
       cornerRadius: 24,
-      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100 },
+      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
       keyframes: {},
       effects: [],
     };
@@ -268,15 +344,43 @@ export default function App() {
     setSelectedLayerId(layer.id);
   };
 
+  const importPhoneAudioFiles = async (files: FileList) => {
+    for (const file of Array.from(files)) {
+      const url = URL.createObjectURL(file);
+      const { durationMs, waveform } = await decodePhoneAudioFile(file, url);
+      const track: AudioTrack = {
+        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: file.name.replace(/\.[^.]+$/, ''),
+        src: url,
+        startTimeMs: 0,
+        durationMs,
+        mediaOffsetMs: 0,
+        volume: 92,
+        fadeInMs: 250,
+        fadeOutMs: 500,
+        bpm: 96,
+        waveform,
+      };
+      commitProject((p) => ({
+        ...p,
+        audioTracks: [...p.audioTracks, track],
+      }));
+      setSaveStatusText(
+        lang === 'bn' ? 'মিউজিক যোগ হয়েছে' : 'Music imported'
+      );
+      setTimeout(() => setSaveStatusText(null), 2000);
+    }
+  };
+
   const handleUploadMediaFiles = async (files: FileList) => {
     const spec = ASPECT_RATIOS[project.aspectRatio];
     for (const file of Array.from(files)) {
       const url = URL.createObjectURL(file);
-      if (file.type.startsWith('image/')) {
+      if (isImageFile(file)) {
         handleAddImageLayer(url, file.name.replace(/\.[^.]+$/, ''));
-      } else if (file.type.startsWith('video/')) {
+      } else if (isVideoFile(file)) {
         const layer: VideoLayer = {
-          id: `vid-${Date.now()}`,
+          id: `vid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           name: file.name.replace(/\.[^.]+$/, ''),
           type: 'video',
           src: url,
@@ -292,39 +396,31 @@ export default function App() {
           durationMs: project.durationMs,
           blendMode: 'source-over',
           cornerRadius: 0,
-          transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100 },
+          transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
           keyframes: {},
           effects: [],
         };
         commitProject((p) => ({ ...p, layers: [...p.layers, layer] }));
         setSelectedLayerId(layer.id);
-      } else if (file.type.startsWith('audio/')) {
-        try {
-          const arr = await file.arrayBuffer();
-          const ctx = new AudioContext();
-          const decoded = await ctx.decodeAudioData(arr);
-          const peaks = extractWaveformPeaks(decoded, 96);
-          const durMs = Math.round(decoded.duration * 1000);
-          void ctx.close();
-          const track: AudioTrack = {
-            id: `aud-${Date.now()}`,
-            name: file.name.replace(/\.[^.]+$/, ''),
-            src: url,
-            startTimeMs: 0,
-            durationMs: durMs,
-            volume: 90,
-            fadeInMs: 300,
-            fadeOutMs: 500,
-            bpm: 96,
-            waveform: peaks,
-          };
-          commitProject((p) => ({
-            ...p,
-            audioTracks: [...p.audioTracks, track],
-          }));
-        } catch {
-          // Ignore unsupported audio file
-        }
+      } else if (isAudioFile(file)) {
+        const { durationMs, waveform } = await decodePhoneAudioFile(file, url);
+        const track: AudioTrack = {
+          id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          name: file.name.replace(/\.[^.]+$/, ''),
+          src: url,
+          startTimeMs: 0,
+          durationMs,
+          mediaOffsetMs: 0,
+          volume: 92,
+          fadeInMs: 250,
+          fadeOutMs: 500,
+          bpm: 96,
+          waveform,
+        };
+        commitProject((p) => ({
+          ...p,
+          audioTracks: [...p.audioTracks, track],
+        }));
       }
     }
   };
@@ -364,7 +460,7 @@ export default function App() {
       cornerRadius: 16,
       inAnimation: 'fadeIn',
       inDurationMs: 550,
-      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100 },
+      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
       keyframes: {},
       effects: [],
     };
@@ -415,7 +511,7 @@ export default function App() {
       durationMs: project.durationMs,
       blendMode: 'source-over',
       cornerRadius: 36,
-      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 90 },
+      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 90, blur: 0 },
       keyframes: {},
       effects: [],
     };
@@ -443,7 +539,7 @@ export default function App() {
       durationMs: project.durationMs,
       blendMode: 'screen',
       cornerRadius: 0,
-      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 80 },
+      transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 80, blur: 0 },
       keyframes: {},
       effects: [],
     };
@@ -472,6 +568,28 @@ export default function App() {
       ...p,
       layers: p.layers.map((l) => (l.id === layerId ? updater(l) : l)),
     }));
+  };
+
+  const handleApplyColorToAll = (
+    adj: ColorAdjustment,
+    filter?: ColorFilterPreset
+  ) => {
+    commitProject((p) => ({
+      ...p,
+      layers: p.layers.map((l) =>
+        l.type === 'image' || l.type === 'video'
+          ? {
+              ...l,
+              colorFilter: filter,
+              colorAdjust: JSON.parse(JSON.stringify(adj)) as ColorAdjustment,
+            }
+          : l
+      ),
+    }));
+    setSaveStatusText(
+      lang === 'bn' ? 'সব ক্লিপে কালার যোগ হয়েছে' : 'Applied to all clips'
+    );
+    setTimeout(() => setSaveStatusText(null), 1800);
   };
 
   const handleApplyEffectToSelected = (effType: EffectType) => {
@@ -527,10 +645,12 @@ export default function App() {
         keyframes: { ...l.keyframes, [prop]: nextList },
       }));
     } else {
+      const currentVal =
+        prop === 'blur' ? (layer.transform.blur ?? 0) : layer.transform[prop];
       const newKf: Keyframe = {
         id: `kf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         timeMs: localTime,
-        value: layer.transform[prop],
+        value: currentVal,
         easing: { ...EASING_PRESETS.alightSnap.curve },
       };
       const nextList = [...existing, newKf].sort((a, b) => a.timeMs - b.timeMs);
@@ -539,6 +659,32 @@ export default function App() {
         keyframes: { ...l.keyframes, [prop]: nextList },
       }));
     }
+  };
+
+  const handleMoveKeyframeTime = (
+    layerId: string,
+    prop: AnimatableProperty,
+    keyframeId: string,
+    newLocalTimeMs: number
+  ) => {
+    updateLayerById(layerId, (l) => {
+      const list = l.keyframes[prop] || [];
+      const clamped = Math.max(0, Math.min(l.durationMs, Math.round(newLocalTimeMs)));
+      const nextList = list
+        .map((k) => (k.id === keyframeId ? { ...k, timeMs: clamped } : k))
+        .sort((a, b) => a.timeMs - b.timeMs);
+      return {
+        ...l,
+        keyframes: { ...l.keyframes, [prop]: nextList },
+      };
+    });
+  };
+
+  const handleClearLayerKeyframes = (layerId: string) => {
+    updateLayerById(layerId, (l) => ({
+      ...l,
+      keyframes: {},
+    }));
   };
 
   const handleApplyKeyframePreset = (
@@ -588,6 +734,38 @@ export default function App() {
             opacity: [
               { id: uid(), timeMs: 0, value: 0, easing: EASING_PRESETS.easeOut.curve },
               { id: uid(), timeMs: Math.min(600, dur), value: 100, easing: EASING_PRESETS.linear.curve },
+            ],
+          },
+        };
+      }
+      if (preset === 'whipPan') {
+        return {
+          ...l,
+          keyframes: {
+            ...l.keyframes,
+            x: [
+              { id: uid(), timeMs: 0, value: 420, easing: EASING_PRESETS.slowFastSlow.curve },
+              { id: uid(), timeMs: Math.min(650, dur), value: 0, easing: EASING_PRESETS.linear.curve },
+            ],
+            blur: [
+              { id: uid(), timeMs: 0, value: 18, easing: EASING_PRESETS.easeOut.curve },
+              { id: uid(), timeMs: Math.min(650, dur), value: 0, easing: EASING_PRESETS.linear.curve },
+            ],
+          },
+        };
+      }
+      if (preset === 'focusPull') {
+        return {
+          ...l,
+          keyframes: {
+            ...l.keyframes,
+            blur: [
+              { id: uid(), timeMs: 0, value: 24, easing: EASING_PRESETS.alightSnap.curve },
+              { id: uid(), timeMs: Math.min(1100, dur), value: 0, easing: EASING_PRESETS.linear.curve },
+            ],
+            scale: [
+              { id: uid(), timeMs: 0, value: 112, easing: EASING_PRESETS.alightSnap.curve },
+              { id: uid(), timeMs: Math.min(1100, dur), value: 100, easing: EASING_PRESETS.linear.curve },
             ],
           },
         };
@@ -647,7 +825,7 @@ export default function App() {
           const val = updates[prop];
           if (val === undefined) return;
           const kfs = nextKeyframes[prop] || [];
-          if (kfs.length > 0) {
+          if (kfs.length > 0 || autoKeyframe) {
             const nearIdx = kfs.findIndex(
               (k) => Math.abs(k.timeMs - localTime) <= 45
             );
@@ -706,6 +884,18 @@ export default function App() {
       const copy = [...p.layers];
       const [item] = copy.splice(idx, 1);
       copy.splice(target, 0, item);
+      return { ...p, layers: copy };
+    });
+  };
+
+  const handleReorderLayer = (fromId: string, toId: string) => {
+    commitProject((p) => {
+      const fromIdx = p.layers.findIndex((l) => l.id === fromId);
+      const toIdx = p.layers.findIndex((l) => l.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return p;
+      const copy = [...p.layers];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
       return { ...p, layers: copy };
     });
   };
@@ -771,8 +961,6 @@ export default function App() {
     setSelectedLayerId(secondHalf.id);
   };
 
-  const selectedLayer =
-    project.layers.find((l) => l.id === selectedLayerId) || null;
   const t = TRANSLATIONS[lang];
 
   return (
@@ -812,8 +1000,10 @@ export default function App() {
               lang={lang}
               layers={project.layers}
               selectedLayerId={selectedLayerId}
-              onSelectLayer={setSelectedLayerId}
+              onSelectLayer={handleSelectLayerAndFocus}
+              onPlayFromLayer={handlePlayFromLayer}
               onAddUploadMedia={(files) => void handleUploadMediaFiles(files)}
+              onAddPhoneAudio={(files) => void importPhoneAudioFiles(files)}
               onAddBackdropImage={handleAddImageLayer}
               onAddSynthAudio={(preset) => void handleAddSynthAudio(preset)}
               onAddSfx={(sfxId) => void handleAddSfx(sfxId)}
@@ -831,6 +1021,7 @@ export default function App() {
               onDuplicateLayer={handleDuplicateLayer}
               onDeleteLayer={handleDeleteLayer}
               onMoveLayer={handleMoveLayerOrder}
+              onReorderLayer={handleReorderLayer}
             />
           </div>
 
@@ -846,7 +1037,10 @@ export default function App() {
               isPlaying={isPlaying}
               selectedLayerId={selectedLayerId}
               snapEnabled={snapEnabled}
+              loopSelectedClip={loopSelectedClip}
+              compareOriginalLayerId={compareOriginal ? selectedLayerId : null}
               onTogglePlay={() => setIsPlaying((p) => !p)}
+              onToggleLoopClip={() => setLoopSelectedClip((v) => !v)}
               onJumpStart={() => handleSeek(0)}
               onSelectLayer={setSelectedLayerId}
               onUpdateTransformAtPlayhead={handleUpdateTransformProps}
@@ -865,12 +1059,18 @@ export default function App() {
               project={project}
               selectedLayer={selectedLayer}
               playheadMs={playheadMs}
+              autoKeyframe={autoKeyframe}
+              compareOriginal={compareOriginal}
+              onToggleAutoKeyframe={() => setAutoKeyframe((a) => !a)}
+              onToggleCompareOriginal={() => setCompareOriginal((c) => !c)}
               onUpdateProjectBackground={(bg) =>
                 commitProject((p) => ({ ...p, background: bg }))
               }
               onUpdateLayer={updateLayerById}
+              onApplyColorToAll={handleApplyColorToAll}
               onToggleKeyframe={handleToggleKeyframe}
               onApplyKeyframePreset={handleApplyKeyframePreset}
+              onClearLayerKeyframes={handleClearLayerKeyframes}
               onJumpKeyframe={handleJumpKeyframe}
               onUpdateTransformProp={(id, prop, value) =>
                 handleUpdateTransformProps(id, { [prop]: value })
@@ -890,14 +1090,20 @@ export default function App() {
           canRedo={historyFuture.length > 0}
           snapEnabled={snapEnabled}
           beatGridEnabled={beatGridEnabled}
+          autoKeyframe={autoKeyframe}
           onUndo={handleUndo}
           onRedo={handleRedo}
           onToggleSnap={() => setSnapEnabled((s) => !s)}
           onToggleBeatGrid={() => setBeatGridEnabled((b) => !b)}
+          onToggleAutoKeyframe={() => setAutoKeyframe((a) => !a)}
           onSeek={handleSeek}
-          onSelectLayer={setSelectedLayerId}
+          onPlayFrom={handlePlayFrom}
+          onSelectLayer={handleSelectLayerAndFocus}
           onToggleVisible={(id) =>
             updateLayerById(id, (l) => ({ ...l, visible: !l.visible }))
+          }
+          onToggleLock={(id) =>
+            updateLayerById(id, (l) => ({ ...l, locked: !l.locked }))
           }
           onDuplicateSelectedLayer={() =>
             selectedLayerId && handleDuplicateLayer(selectedLayerId)
@@ -910,11 +1116,22 @@ export default function App() {
           }
           onSplitSelectedLayer={handleSplitSelectedLayer}
           onJumpKeyframe={handleJumpKeyframe}
+          onToggleKeyframe={handleToggleKeyframe}
+          onMoveKeyframeTime={handleMoveKeyframeTime}
+          onAddPhoneAudio={(files) => void importPhoneAudioFiles(files)}
           onUpdateAudioStart={(id, startTimeMs) =>
             commitProject((p) => ({
               ...p,
               audioTracks: p.audioTracks.map((a) =>
                 a.id === id ? { ...a, startTimeMs } : a
+              ),
+            }))
+          }
+          onUpdateAudioOffset={(id, mediaOffsetMs) =>
+            commitProject((p) => ({
+              ...p,
+              audioTracks: p.audioTracks.map((a) =>
+                a.id === id ? { ...a, mediaOffsetMs } : a
               ),
             }))
           }

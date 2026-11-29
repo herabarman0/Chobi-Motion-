@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Play, Pause, SkipBack, Camera, LayoutTemplate } from 'lucide-react';
+import {
+  Play,
+  Pause,
+  SkipBack,
+  Camera,
+  LayoutTemplate,
+  Repeat,
+} from 'lucide-react';
 import {
   ASPECT_RATIOS,
   AnimatableProperty,
@@ -23,7 +30,10 @@ interface CanvasStageProps {
   isPlaying: boolean;
   selectedLayerId: string | null;
   snapEnabled: boolean;
+  loopSelectedClip: boolean;
+  compareOriginalLayerId: string | null;
   onTogglePlay: () => void;
+  onToggleLoopClip: () => void;
   onJumpStart: () => void;
   onSelectLayer: (id: string | null) => void;
   onUpdateTransformAtPlayhead: (
@@ -68,7 +78,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   isPlaying,
   selectedLayerId,
   snapEnabled,
+  loopSelectedClip,
+  compareOriginalLayerId,
   onTogglePlay,
+  onToggleLoopClip,
   onJumpStart,
   onSelectLayer,
   onUpdateTransformAtPlayhead,
@@ -84,38 +97,67 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   });
   const [assetTick, setAssetTick] = useState(0);
 
+  const playheadRef = useRef(playheadMs);
+  playheadRef.current = playheadMs;
+
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
+  const selectedIdRef = useRef(selectedLayerId);
+  selectedIdRef.current = selectedLayerId;
+
+  const snapRef = useRef(snapGuides);
+  snapRef.current = snapGuides;
+
+  const compareIdRef = useRef(compareOriginalLayerId);
+  compareIdRef.current = compareOriginalLayerId;
+
   const spec = ASPECT_RATIOS[project.aspectRatio];
 
-  const drawNow = useCallback(() => {
+  const drawFrameAt = useCallback((time: number, playing: boolean) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    syncVideoElements(project, playheadMs, isPlaying);
+    const proj = projectRef.current;
+    syncVideoElements(proj, time, playing);
 
-    renderProjectFrame(ctx, project, playheadMs, {
-      selectedLayerId,
-      showGizmo: !isPlaying,
-      snapGuides,
+    renderProjectFrame(ctx, proj, time, {
+      selectedLayerId: selectedIdRef.current,
+      showGizmo: !playing,
+      snapGuides: snapRef.current,
+      bypassColorForLayerId: compareIdRef.current,
       onAssetLoad: () => setAssetTick((v) => v + 1),
     });
-  }, [project, playheadMs, isPlaying, selectedLayerId, snapGuides]);
+  }, []);
 
   useEffect(() => {
-    drawNow();
-  }, [drawNow, assetTick]);
+    drawFrameAt(playheadMs, isPlaying);
+  }, [
+    project,
+    playheadMs,
+    isPlaying,
+    selectedLayerId,
+    snapGuides,
+    compareOriginalLayerId,
+    assetTick,
+    drawFrameAt,
+  ]);
 
   useEffect(() => {
     if (!isPlaying) return;
     let raf = 0;
     const loop = () => {
-      drawNow();
+      drawFrameAt(playheadRef.current, true);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, drawNow]);
+  }, [isPlaying, drawFrameAt]);
 
   const toCanvasCoords = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -313,6 +355,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             className="w-full h-full block touch-none cursor-crosshair"
           />
 
+          {compareOriginalLayerId && (
+            <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-black/75 border border-white/15 text-[10px] font-semibold text-amber-300 pointer-events-none">
+              ORIGINAL (BEFORE)
+            </div>
+          )}
+
           {project.layers.length === 0 && (
             <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
               <p className="text-xs text-zinc-300 max-w-[240px] leading-relaxed">
@@ -332,14 +380,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       </div>
 
       {/* CapCut Transport Bar */}
-      <div className="h-[42px] bg-[#141417] border-t border-white/[0.06] px-4 flex items-center justify-between gap-4 shrink-0">
-        <div className="font-mono-tabular text-xs text-zinc-200 tracking-tight">
+      <div className="h-[42px] bg-[#141417] border-t border-white/[0.06] px-4 flex items-center justify-between gap-2 shrink-0">
+        <div className="font-mono-tabular text-xs text-zinc-200 tracking-tight shrink-0">
           <span className="text-[#00E5D1]">{formatTimecode(playheadMs)}</span>
           <span className="text-zinc-600 mx-1.5">/</span>
           <span className="text-zinc-400">{formatTimecode(project.durationMs)}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onJumpStart}
@@ -362,13 +410,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             )}
             <span>{isPlaying ? t.pause : t.play}</span>
           </button>
+
+          <button
+            type="button"
+            disabled={!selectedLayerId}
+            onClick={onToggleLoopClip}
+            title={t.loopClip}
+            className={`h-7 px-2 rounded text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none ${
+              loopSelectedClip && selectedLayerId
+                ? 'bg-[#00C2CB]/20 text-[#00E5D1] border border-[#00C2CB]/50'
+                : 'bg-white/[0.06] text-zinc-300 hover:bg-white/[0.12]'
+            }`}
+          >
+            <Repeat className="w-3 h-3" />
+            <span className="hidden sm:inline">{t.loopClip}</span>
+          </button>
         </div>
 
         <button
           type="button"
           onClick={onSnapshotPng}
           title={t.snapshotPng}
-          className="h-7 px-2.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] font-medium text-zinc-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+          className="h-7 px-2.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] font-medium text-zinc-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer shrink-0"
         >
           <Camera className="w-3.5 h-3.5 text-zinc-400" />
           <span>{t.snapshotPng}</span>
