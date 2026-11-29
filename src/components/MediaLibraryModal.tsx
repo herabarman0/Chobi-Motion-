@@ -167,7 +167,7 @@ export const MediaLibraryModal: React.FC<MediaLibraryModalProps> = ({
               <input
                 ref={uploadRef}
                 type="file"
-                accept="image/*,video/*,audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+                accept="image/*,video/*"
                 multiple
                 onChange={(e) => {
                   if (e.target.files?.length) {

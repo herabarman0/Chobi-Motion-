@@ -34,6 +34,13 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     addElements: 'নতুন যোগ করুন',
     addPhoto: 'ছবি আপলোড',
     addVideo: 'ভিডিও আপলোড',
+    galleryPhotoVideo: 'গ্যালারি থেকে ছবি / ভিডিও নিন',
+    galleryHint: 'সরাসরি ফোনের গ্যালারি খুলবে',
+    editSelectedText: 'সিলেক্ট করা লেখা এডিট করুন',
+    editTextBtn: 'লেখা এডিট',
+    fitToVideo: 'ভিডিও সমান সময়',
+    mobTimeline: 'টাইমলাইন',
+    mobEdit: 'এডিট/টেক্সট',
     addText: 'ডিফল্ট টেক্সট',
     addShape: 'শেপ',
     addOverlay: 'পার্টিকেল',
@@ -68,7 +75,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     zoomFit: 'ফিট',
     loopClip: 'ক্লিপ লুপ',
     playFromHere: 'এখান থেকে প্লে',
-    emptyCanvas: 'টেমপ্লেট বেছে নিন অথবা বাম প্যানেল থেকে ছবি ও টেক্সট যোগ করুন',
+    emptyCanvas: 'টেমপ্লেট বেছে নিন অথবা গ্যালারি থেকে ভিডিও ও ছবি যোগ করুন',
 
     // Right Inspector (CapCut Details Panel)
     selectLayerPrompt: 'কালার এডিট, ইফেক্ট ও অ্যানিমেশন করতে যেকোনো লেয়ার সিলেক্ট করুন',
@@ -191,7 +198,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     templatesDesc: 'এক ক্লিকে রেডিমেড অ্যানিমেটেড স্ট্যাটাস প্রজেক্ট লোড করুন এবং নিজের মতো এডিট করুন।',
     useTemplate: 'ব্যবহার করুন',
     mediaTitle: 'মিডিয়া, গান ও সাউন্ড ইফেক্ট',
-    uploadFiles: 'ডিভাইস থেকে আপলোড করুন (ছবি, ভিডিও, অডিও)',
+    uploadFiles: 'গ্যালারি থেকে ছবি বা ভিডিও নিন',
     builtinBackdrops: 'স্টক ব্যাকগ্রাউন্ড',
     builtinAudio: 'ব্যাকগ্রাউন্ড মিউজিক',
     builtinSfx: 'সাউন্ড ইফেক্ট (SFX)',
@@ -242,6 +249,13 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     addElements: 'Create',
     addPhoto: 'Upload Photo',
     addVideo: 'Upload Video',
+    galleryPhotoVideo: 'Pick Photo / Video from Gallery',
+    galleryHint: 'Opens your phone Gallery directly',
+    editSelectedText: 'Edit Selected Text',
+    editTextBtn: 'Edit Text',
+    fitToVideo: 'Fit to Clips',
+    mobTimeline: 'Timeline',
+    mobEdit: 'Edit/Text',
     addText: 'Default Text',
     addShape: 'Shape',
     addOverlay: 'Particles',
@@ -275,7 +289,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     zoomFit: 'Fit',
     loopClip: 'Loop Clip',
     playFromHere: 'Play Here',
-    emptyCanvas: 'Choose a template or add media and text from the left panel',
+    emptyCanvas: 'Choose a template or add photo/video from your Gallery',
 
     selectLayerPrompt: 'Select any clip or layer to edit color, effects, and animations',
     projectSettings: 'Canvas Background',
@@ -394,7 +408,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     templatesDesc: 'Load an animated status project with effects, color grading, and SFX, then customize.',
     useTemplate: 'Use Template',
     mediaTitle: 'Media, Music & Sound FX',
-    uploadFiles: 'Upload from device (Photo, Video, Audio)',
+    uploadFiles: 'Pick Photo or Video from Gallery',
     builtinBackdrops: 'Stock Backdrops',
     builtinAudio: 'Background Music',
     builtinSfx: 'Sound Effects (SFX)',
@@ -425,4 +439,12 @@ export function formatTimecode(ms: number): string {
   const secs = totalSec % 60;
   const centis = Math.floor((clamped % 1000) / 10);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}`;
+}
+
+export function formatDurationShort(ms: number): string {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }

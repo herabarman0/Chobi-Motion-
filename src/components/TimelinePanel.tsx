@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Scissors,
   ZoomIn,
@@ -22,6 +22,8 @@ import {
   Unlock,
   Smartphone,
   Plus,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import {
   AnimatableProperty,
@@ -30,9 +32,10 @@ import {
   Layer,
   Project,
 } from '../types/editor';
-import { TRANSLATIONS } from '../utils/i18n';
+import { formatDurationShort, TRANSLATIONS } from '../utils/i18n';
 
 interface TimelinePanelProps {
+  className?: string;
   lang: Language;
   project: Project;
   playheadMs: number;
@@ -52,6 +55,7 @@ interface TimelinePanelProps {
   onSelectLayer: (id: string) => void;
   onToggleVisible: (id: string) => void;
   onToggleLock: (id: string) => void;
+  onMoveLayer: (id: string, dir: 'up' | 'down') => void;
   onDuplicateSelectedLayer: () => void;
   onDeleteSelectedLayer: () => void;
   onUpdateLayerTiming: (
@@ -141,6 +145,7 @@ const KF_SUBTRACK_PROPS: { prop: AnimatableProperty; label: string }[] = [
 ];
 
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
+  className = '',
   lang,
   project,
   playheadMs,
@@ -160,6 +165,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onSelectLayer,
   onToggleVisible,
   onToggleLock,
+  onMoveLayer,
   onDuplicateSelectedLayer,
   onDeleteSelectedLayer,
   onUpdateLayerTiming,
@@ -174,11 +180,31 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onDeleteAudioTrack,
 }) => {
   const t = TRANSLATIONS[lang];
-  const [pxPerSec, setPxPerSec] = useState(95);
+  const [pxPerSec, setPxPerSec] = useState(() =>
+    project.durationMs > 45000 ? 28 : 85
+  );
   const [showKfTracks, setShowKfTracks] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const trackContainerRef = useRef<HTMLDivElement>(null);
   const phoneAudioInputRef = useRef<HTMLInputElement>(null);
   const dragRef = useRef<TrackDrag>({ kind: 'none' });
+
+  const callbacksRef = useRef({
+    onSeek,
+    onUpdateLayerTiming,
+    onUpdateAudioStart,
+    onMoveKeyframeTime,
+    pxPerSec,
+    durationMs: project.durationMs,
+  });
+  callbacksRef.current = {
+    onSeek,
+    onUpdateLayerTiming,
+    onUpdateAudioStart,
+    onMoveKeyframeTime,
+    pxPerSec,
+    durationMs: project.durationMs,
+  };
 
   const totalWidthPx = Math.max(
     640,
@@ -190,66 +216,102 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const x = clientX - rect.left + el.scrollLeft;
-    const ms = (x / pxPerSec) * 1000;
-    return Math.max(0, Math.min(project.durationMs, Math.round(ms)));
+    const ms = (x / callbacksRef.current.pxPerSec) * 1000;
+    return Math.max(0, Math.min(callbacksRef.current.durationMs, Math.round(ms)));
+  };
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const onWindowMove = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (drag.kind === 'none') return;
+      const {
+        onSeek: seekFn,
+        onUpdateLayerTiming: updateTimingFn,
+        onUpdateAudioStart: updateAudioFn,
+        onMoveKeyframeTime: moveKfFn,
+        pxPerSec: scalePx,
+      } = callbacksRef.current;
+
+      if (drag.kind === 'scrub') {
+        seekFn(clientXToMs(e.clientX));
+        return;
+      }
+
+      const dxPx = e.clientX - drag.startMouseX;
+      const dxMs = Math.round((dxPx / scalePx) * 1000);
+      const maxTimelineMs = 1800000;
+
+      if (drag.kind === 'move') {
+        const nextStart = Math.max(
+          0,
+          Math.min(maxTimelineMs, drag.origStart + dxMs)
+        );
+        updateTimingFn(drag.layerId, nextStart, drag.origDur);
+      } else if (drag.kind === 'trimStart') {
+        const maxStart = drag.origStart + drag.origDur - 250;
+        const nextStart = Math.max(0, Math.min(maxStart, drag.origStart + dxMs));
+        const nextDur = drag.origDur - (nextStart - drag.origStart);
+        updateTimingFn(drag.layerId, nextStart, nextDur);
+      } else if (drag.kind === 'trimEnd') {
+        const nextDur = Math.max(
+          250,
+          Math.min(maxTimelineMs - drag.origStart, drag.origDur + dxMs)
+        );
+        updateTimingFn(drag.layerId, drag.origStart, nextDur);
+      } else if (drag.kind === 'moveAudio') {
+        const nextStart = Math.max(
+          0,
+          Math.min(maxTimelineMs, drag.origStart + dxMs)
+        );
+        updateAudioFn(drag.audioId, nextStart);
+      } else if (drag.kind === 'moveKeyframe') {
+        const nextTime = Math.max(
+          0,
+          Math.min(drag.layerDurMs, drag.origTimeMs + dxMs)
+        );
+        moveKfFn(drag.layerId, drag.prop, drag.keyframeId, nextTime);
+      }
+    };
+
+    const onWindowUp = () => {
+      dragRef.current = { kind: 'none' };
+      setIsDragging(false);
+    };
+
+    window.addEventListener('pointermove', onWindowMove);
+    window.addEventListener('pointerup', onWindowUp);
+    window.addEventListener('pointercancel', onWindowUp);
+    return () => {
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', onWindowUp);
+      window.removeEventListener('pointercancel', onWindowUp);
+    };
+  }, [isDragging]);
+
+  const startDrag = (drag: TrackDrag) => {
+    dragRef.current = drag;
+    setIsDragging(true);
   };
 
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = { kind: 'scrub' };
+    startDrag({ kind: 'scrub' });
     onSeek(clientXToMs(e.clientX));
   };
 
-  const handleTrackPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (drag.kind === 'none') return;
-    if (drag.kind === 'scrub') {
-      onSeek(clientXToMs(e.clientX));
-      return;
-    }
-
-    const dxPx = e.clientX - drag.startMouseX;
-    const dxMs = Math.round((dxPx / pxPerSec) * 1000);
-
-    if (drag.kind === 'move') {
-      const nextStart = Math.max(
-        0,
-        Math.min(project.durationMs - 200, drag.origStart + dxMs)
-      );
-      onUpdateLayerTiming(drag.layerId, nextStart, drag.origDur);
-    } else if (drag.kind === 'trimStart') {
-      const maxStart = drag.origStart + drag.origDur - 250;
-      const nextStart = Math.max(0, Math.min(maxStart, drag.origStart + dxMs));
-      const nextDur = drag.origDur - (nextStart - drag.origStart);
-      onUpdateLayerTiming(drag.layerId, nextStart, nextDur);
-    } else if (drag.kind === 'trimEnd') {
-      const nextDur = Math.max(
-        250,
-        Math.min(project.durationMs - drag.origStart, drag.origDur + dxMs)
-      );
-      onUpdateLayerTiming(drag.layerId, drag.origStart, nextDur);
-    } else if (drag.kind === 'moveAudio') {
-      const nextStart = Math.max(
-        0,
-        Math.min(project.durationMs - 200, drag.origStart + dxMs)
-      );
-      onUpdateAudioStart(drag.audioId, nextStart);
-    } else if (drag.kind === 'moveKeyframe') {
-      const nextTime = Math.max(
-        0,
-        Math.min(drag.layerDurMs, drag.origTimeMs + dxMs)
-      );
-      onMoveKeyframeTime(drag.layerId, drag.prop, drag.keyframeId, nextTime);
-    }
-  };
-
-  const handlePointerUp = () => {
-    dragRef.current = { kind: 'none' };
-  };
-
   const secondsCount = Math.ceil(project.durationMs / 1000);
+  const rulerStepSec =
+    pxPerSec >= 60 ? 1 : pxPerSec >= 32 ? 2 : pxPerSec >= 16 ? 5 : 15;
+  const rulerTicks: number[] = [];
+  for (let s = 0; s <= secondsCount; s += rulerStepSec) {
+    rulerTicks.push(s);
+  }
+
   const beatBpm = project.audioTracks.find((a) => !a.isSfx)?.bpm || 96;
   const beatStepMs = (60 / beatBpm) * 1000;
+  const beatStepPx = (beatStepMs / 1000) * pxPerSec;
+  const beatStride = beatStepPx < 10 ? 4 : beatStepPx < 18 ? 2 : 1;
 
   const getAllKeyframeTimes = (layer: Layer): number[] => {
     const set = new Set<number>();
@@ -263,7 +325,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const displayLayers = [...project.layers].reverse();
 
   return (
-    <section className="h-[255px] lg:h-[280px] bg-[#121215] border-t border-white/[0.08] flex flex-col shrink-0 select-none">
+    <section
+      className={`bg-[#121215] border-t border-white/[0.08] flex flex-col shrink-0 select-none ${
+        className || 'h-[255px] lg:h-[280px]'
+      }`}
+    >
       {/* CapCut Timeline Action Toolbar */}
       <div className="h-9 px-3 bg-[#16161A] border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1 shrink-0">
@@ -437,14 +503,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
           <button
             type="button"
-            onClick={() => setPxPerSec((v) => Math.max(40, v - 20))}
+            onClick={() => setPxPerSec((v) => Math.max(10, v - 15))}
             className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] cursor-pointer"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
           <input
             type="range"
-            min={40}
+            min={10}
             max={200}
             value={pxPerSec}
             onChange={(e) => setPxPerSec(Number(e.target.value))}
@@ -452,7 +518,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           />
           <button
             type="button"
-            onClick={() => setPxPerSec((v) => Math.min(200, v + 20))}
+            onClick={() => setPxPerSec((v) => Math.min(200, v + 15))}
             className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] cursor-pointer"
           >
             <ZoomIn className="w-3.5 h-3.5" />
@@ -488,6 +554,28 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       <span className="text-[11px] truncate">{layer.name}</span>
                     </div>
                     <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onMoveLayer(layer.id, 'up');
+                        }}
+                        title={t.moveUp}
+                        className="p-0.5 text-zinc-500 hover:text-zinc-100 cursor-pointer"
+                      >
+                        <ArrowUp className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onMoveLayer(layer.id, 'down');
+                        }}
+                        title={t.moveDown}
+                        className="p-0.5 text-zinc-500 hover:text-zinc-100 cursor-pointer"
+                      >
+                        <ArrowDown className="w-2.5 h-2.5" />
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -574,32 +662,29 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         {/* Scrollable Timeline Canvas */}
         <div
           ref={trackContainerRef}
-          onPointerMove={handleTrackPointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
           className="flex-1 overflow-auto relative min-h-0 bg-[#101013]"
         >
           <div
-            style={{ width: `${totalWidthPx + 48}px` }}
+            style={{ width: `${totalWidthPx + 80}px` }}
             className="relative min-h-full"
           >
-            {/* Ruler (Double-click anywhere on ruler plays right from that spot!) */}
+            {/* Ruler (Drag to scrub, double-click plays right from spot) */}
             <div
               onPointerDown={handleRulerPointerDown}
               onDoubleClick={(e) => onPlayFrom(clientXToMs(e.clientX))}
-              className="h-6 bg-[#17171B] border-b border-white/[0.06] sticky top-0 z-20 cursor-ew-resize"
+              className="h-6 bg-[#17171B] border-b border-white/[0.06] sticky top-0 z-20 cursor-ew-resize touch-none"
             >
-              {Array.from({ length: secondsCount + 1 }).map((_, sec) => (
+              {rulerTicks.map((sec) => (
                 <React.Fragment key={sec}>
                   <div
                     style={{ left: `${sec * pxPerSec}px` }}
-                    className="absolute top-0 bottom-0 border-l border-white/[0.16] pl-1 text-[10px] font-mono-tabular text-zinc-400 flex items-center pointer-events-none"
+                    className="absolute top-0 bottom-0 border-l border-white/[0.16] pl-1 text-[10px] font-mono-tabular text-zinc-400 flex items-center pointer-events-none whitespace-nowrap"
                   >
-                    {sec}s
+                    {sec === 0 ? '0s' : formatDurationShort(sec * 1000)}
                   </div>
-                  {sec < secondsCount && (
+                  {sec + rulerStepSec / 2 <= secondsCount && (
                     <div
-                      style={{ left: `${(sec + 0.5) * pxPerSec}px` }}
+                      style={{ left: `${(sec + rulerStepSec / 2) * pxPerSec}px` }}
                       className="absolute bottom-0 h-1.5 border-l border-white/[0.08] pointer-events-none"
                     />
                   )}
@@ -610,11 +695,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             {beatGridEnabled && (
               <div className="absolute inset-0 top-6 pointer-events-none z-0">
                 {Array.from({
-                  length: Math.floor(project.durationMs / beatStepMs),
+                  length: Math.floor(project.durationMs / (beatStepMs * beatStride)),
                 }).map((_, i) => (
                   <div
                     key={i}
-                    style={{ left: `${((i * beatStepMs) / 1000) * pxPerSec}px` }}
+                    style={{
+                      left: `${((i * beatStepMs * beatStride) / 1000) * pxPerSec}px`,
+                    }}
                     className="absolute top-0 bottom-0 border-l border-amber-400/15"
                   />
                 ))}
@@ -625,7 +712,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               {displayLayers.map((layer) => {
                 const leftPx = (layer.startTimeMs / 1000) * pxPerSec;
                 const widthPx = Math.max(
-                  24,
+                  28,
                   (layer.durationMs / 1000) * pxPerSec
                 );
                 const isSelected = layer.id === selectedLayerId;
@@ -644,16 +731,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           e.stopPropagation();
                           onSelectLayer(layer.id);
                           if (layer.locked) return;
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          dragRef.current = {
+                          startDrag({
                             kind: 'move',
                             layerId: layer.id,
                             startMouseX: e.clientX,
                             origStart: layer.startTimeMs,
                             origDur: layer.durationMs,
-                          };
+                          });
                         }}
-                        className={`absolute top-0.5 bottom-0.5 rounded border flex items-center px-2.5 transition-shadow cursor-grab active:cursor-grabbing ${
+                        className={`absolute top-0.5 bottom-0.5 rounded border flex items-center px-3 transition-shadow touch-none cursor-grab active:cursor-grabbing ${
                           LAYER_BAR_COLORS[layer.type]
                         } ${isSelected ? 'ring-1 ring-white' : ''}`}
                       >
@@ -662,16 +748,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             e.stopPropagation();
                             onSelectLayer(layer.id);
                             if (layer.locked) return;
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                            dragRef.current = {
+                            startDrag({
                               kind: 'trimStart',
                               layerId: layer.id,
                               startMouseX: e.clientX,
                               origStart: layer.startTimeMs,
                               origDur: layer.durationMs,
-                            };
+                            });
                           }}
-                          className="absolute left-0 top-0 bottom-0 w-2 cursor-w-resize hover:bg-white/40 rounded-l"
+                          className="absolute left-0 top-0 bottom-0 w-3 sm:w-2.5 cursor-w-resize hover:bg-white/40 active:bg-[#00E5D1]/70 rounded-l touch-none"
                         />
 
                         <span className="text-[11px] font-medium truncate pointer-events-none">
@@ -702,16 +787,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             e.stopPropagation();
                             onSelectLayer(layer.id);
                             if (layer.locked) return;
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                            dragRef.current = {
+                            startDrag({
                               kind: 'trimEnd',
                               layerId: layer.id,
                               startMouseX: e.clientX,
                               origStart: layer.startTimeMs,
                               origDur: layer.durationMs,
-                            };
+                            });
                           }}
-                          className="absolute right-0 top-0 bottom-0 w-2 cursor-e-resize hover:bg-white/40 rounded-r"
+                          className="absolute right-0 top-0 bottom-0 w-3 sm:w-2.5 cursor-e-resize hover:bg-white/40 active:bg-[#00E5D1]/70 rounded-r touch-none"
                         />
                       </div>
                     </div>
@@ -767,10 +851,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                     onPointerDown={(e) => {
                                       e.stopPropagation();
                                       onSeek(layer.startTimeMs + kf.timeMs);
-                                      e.currentTarget.setPointerCapture(
-                                        e.pointerId
-                                      );
-                                      dragRef.current = {
+                                      startDrag({
                                         kind: 'moveKeyframe',
                                         layerId: layer.id,
                                         prop,
@@ -778,10 +859,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                         startMouseX: e.clientX,
                                         origTimeMs: kf.timeMs,
                                         layerDurMs: layer.durationMs,
-                                      };
+                                      });
                                     }}
                                     title={`${prop}: ${Math.round(kf.value)} @ ${(kf.timeMs / 1000).toFixed(2)}s`}
-                                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-3 h-3 rotate-45 border cursor-ew-resize transition-transform hover:scale-125 ${
+                                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-3 h-3 rotate-45 border cursor-ew-resize touch-none transition-transform hover:scale-125 ${
                                       isAtHead
                                         ? 'bg-white border-[#00E5D1] scale-110'
                                         : 'bg-[#00E5D1] border-[#101012]'
@@ -813,15 +894,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        e.currentTarget.setPointerCapture(e.pointerId);
-                        dragRef.current = {
+                        startDrag({
                           kind: 'moveAudio',
                           audioId: track.id,
                           startMouseX: e.clientX,
                           origStart: track.startTimeMs,
-                        };
+                        });
                       }}
-                      className={`h-8 rounded border px-2 flex items-center justify-between gap-2 overflow-hidden relative cursor-grab active:cursor-grabbing ${
+                      className={`h-8 rounded border px-2 flex items-center justify-between gap-2 overflow-hidden relative touch-none cursor-grab active:cursor-grabbing ${
                         isSfx
                           ? 'bg-[#4C3216] border-amber-500/50'
                           : 'bg-[#124542] border-[#00C2CB]/50'

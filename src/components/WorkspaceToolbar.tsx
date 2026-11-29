@@ -1,12 +1,12 @@
 import React, { useRef } from 'react';
-import { Save, Upload, FileJson } from 'lucide-react';
+import { Save, Upload, FileJson, Maximize2 } from 'lucide-react';
 import {
   ASPECT_RATIOS,
   AspectRatioId,
   Language,
   Project,
 } from '../types/editor';
-import { TRANSLATIONS } from '../utils/i18n';
+import { formatDurationShort, TRANSLATIONS } from '../utils/i18n';
 
 interface WorkspaceToolbarProps {
   lang: Language;
@@ -15,11 +15,24 @@ interface WorkspaceToolbarProps {
   onChangeTitle: (title: string) => void;
   onChangeRatio: (ratio: AspectRatioId) => void;
   onChangeDuration: (durationMs: number) => void;
+  onFitDurationToClips: () => void;
   onSaveLocal: () => void;
   onExportJson: () => void;
   onImportJson: (proj: Project) => void;
   saveStatusText: string | null;
 }
+
+const DURATION_PRESETS_MS = [
+  5000,
+  8000,
+  10000,
+  15000,
+  30000,
+  60000,
+  120000,
+  180000,
+  300000,
+];
 
 export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   lang,
@@ -28,6 +41,7 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   onChangeTitle,
   onChangeRatio,
   onChangeDuration,
+  onFitDurationToClips,
   onSaveLocal,
   onExportJson,
   onImportJson,
@@ -55,14 +69,19 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
     e.target.value = '';
   };
 
+  const hasExactPreset = DURATION_PRESETS_MS.includes(project.durationMs);
+  const durationOptions = hasExactPreset
+    ? DURATION_PRESETS_MS
+    : [...DURATION_PRESETS_MS, project.durationMs].sort((a, b) => a - b);
+
   return (
     <div className="h-[40px] bg-[#18181C] border-b border-white/[0.06] px-3 lg:px-5 flex items-center justify-between gap-3 overflow-x-auto shrink-0">
-      <div className="flex items-center gap-3 shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0">
         <input
           type="text"
           value={project.title}
           onChange={(e) => onChangeTitle(e.target.value)}
-          className="bg-transparent text-xs font-medium text-zinc-200 focus:outline-none border-b border-transparent focus:border-[#00C2CB] w-40 sm:w-52 truncate"
+          className="bg-transparent text-xs font-medium text-zinc-200 focus:outline-none border-b border-transparent focus:border-[#00C2CB] w-32 sm:w-48 truncate"
         />
 
         {/* Aspect ratio segmented control */}
@@ -83,7 +102,7 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           <span className="text-[11px] text-zinc-400 whitespace-nowrap hidden sm:inline">
             {t.duration}:
           </span>
@@ -91,17 +110,23 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
             value={project.durationMs}
             onChange={(e) => onChangeDuration(Number(e.target.value))}
             aria-label={t.duration}
-            className="bg-[#101012] border border-white/[0.08] rounded px-2 py-0.5 text-[11px] font-mono-tabular text-zinc-200 focus:outline-none focus:border-[#00C2CB] cursor-pointer"
+            className="bg-[#101012] border border-white/[0.08] rounded px-2 py-0.5 text-[11px] font-mono-tabular text-[#00E5D1] focus:outline-none focus:border-[#00C2CB] cursor-pointer"
           >
-            <option value={5000}>5.0s</option>
-            <option value={7000}>7.0s</option>
-            <option value={8000}>8.0s</option>
-            <option value={10000}>10.0s</option>
-            <option value={12000}>12.0s</option>
-            <option value={15000}>15.0s</option>
-            <option value={20000}>20.0s</option>
-            <option value={30000}>30.0s</option>
+            {durationOptions.map((ms) => (
+              <option key={ms} value={ms}>
+                {formatDurationShort(ms)}
+              </option>
+            ))}
           </select>
+          <button
+            type="button"
+            onClick={onFitDurationToClips}
+            title={t.fitToVideo}
+            className="h-6 px-1.5 rounded bg-white/[0.06] hover:bg-[#00C2CB]/20 text-[10px] text-zinc-300 hover:text-[#00E5D1] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Maximize2 className="w-2.5 h-2.5" />
+            <span className="hidden md:inline">{t.fitToVideo}</span>
+          </button>
         </div>
 
         <span className="hidden xl:inline text-[11px] font-mono-tabular text-zinc-500 whitespace-nowrap">

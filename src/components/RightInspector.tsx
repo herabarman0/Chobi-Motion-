@@ -53,10 +53,17 @@ interface RightInspectorProps {
   playheadMs: number;
   autoKeyframe: boolean;
   compareOriginal: boolean;
+  activeTab?: InspectorTab;
+  onTabChange?: (tab: InspectorTab) => void;
   onToggleAutoKeyframe: () => void;
   onToggleCompareOriginal: () => void;
+  onSelectLayer?: (layerId: string) => void;
   onUpdateProjectBackground: (bg: Project['background']) => void;
-  onUpdateLayer: (layerId: string, updater: (layer: Layer) => Layer) => void;
+  onUpdateLayer: (
+    layerId: string,
+    updater: (layer: Layer) => Layer,
+    recordHistory?: boolean
+  ) => void;
   onApplyColorToAll: (
     adj: ColorAdjustment,
     filter?: ColorFilterPreset
@@ -68,7 +75,8 @@ interface RightInspectorProps {
   onUpdateTransformProp: (
     layerId: string,
     prop: AnimatableProperty,
-    value: number
+    value: number,
+    recordHistory?: boolean
   ) => void;
   onUpdateSegmentCurve: (
     layerId: string,
@@ -209,12 +217,15 @@ const HSL_CHANNELS: { id: HslChannelId; dot: string; label: string }[] = [
 export const RightInspector: React.FC<RightInspectorProps> = ({
   lang,
   project,
-  selectedLayer,
+  selectedLayer: selectedLayerProp,
   playheadMs,
   autoKeyframe,
   compareOriginal,
+  activeTab,
+  onTabChange,
   onToggleAutoKeyframe,
   onToggleCompareOriginal,
+  onSelectLayer,
   onUpdateProjectBackground,
   onUpdateLayer,
   onApplyColorToAll,
@@ -226,12 +237,42 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onUpdateSegmentCurve,
 }) => {
   const t = TRANSLATIONS[lang];
-  const [tab, setTab] = useState<InspectorTab>('basic');
+  const [internalTab, setInternalTab] = useState<InspectorTab>('basic');
+  const tab = activeTab ?? internalTab;
+  const visualMediaLayers = project.layers.filter(
+    (l) => l.type === 'video' || l.type === 'image'
+  );
+  const preferredMediaLayer =
+    visualMediaLayers.find(
+      (l) =>
+        l.type === 'video' &&
+        playheadMs >= l.startTimeMs &&
+        playheadMs <= l.startTimeMs + l.durationMs
+    ) ||
+    visualMediaLayers.find((l) => l.type === 'video') ||
+    visualMediaLayers[visualMediaLayers.length - 1] ||
+    null;
+
+  const setTab = (next: InspectorTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+    if (
+      next === 'color' &&
+      preferredMediaLayer &&
+      (!selectedLayerProp ||
+        (selectedLayerProp.type !== 'video' && selectedLayerProp.type !== 'image'))
+    ) {
+      onSelectLayer?.(preferredMediaLayer.id);
+    }
+  };
   const [colorSubTab, setColorSubTab] = useState<ColorSubTab>('basic');
   const [activeHsl, setActiveHsl] = useState<HslChannelId>('cyan');
   const [graphProp, setGraphProp] = useState<AnimatableProperty>('scale');
 
-  if (!selectedLayer) {
+  const activeLayer =
+    selectedLayerProp || (tab === 'color' ? preferredMediaLayer : null);
+
+  if (!activeLayer) {
     return (
       <aside className="bg-[#151518] border-l border-white/[0.07] p-4 flex flex-col gap-5 overflow-y-auto h-full">
         <div>
@@ -328,37 +369,49 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     );
   }
 
-  const localTimeMs = Math.max(0, playheadMs - selectedLayer.startTimeMs);
-  const currentTf = evaluateLayerTransform(selectedLayer, playheadMs);
+  const selectedLayer = activeLayer;
+  const activeId = activeLayer.id;
+  const localTimeMs = Math.max(0, playheadMs - activeLayer.startTimeMs);
+  const currentTf = evaluateLayerTransform(activeLayer, playheadMs);
   const adj: ColorAdjustment = {
     ...DEFAULT_COLOR_ADJUST,
-    ...(selectedLayer.colorAdjust || {}),
+    ...(activeLayer.colorAdjust || {}),
   };
 
-  const updateColorAdjust = (patch: Partial<ColorAdjustment>) => {
-    onUpdateLayer(selectedLayer.id, (l) => ({
-      ...l,
-      colorAdjust: {
-        ...DEFAULT_COLOR_ADJUST,
-        ...(l.colorAdjust || {}),
-        ...patch,
-      },
-    }));
+  const updateColorAdjust = (
+    patch: Partial<ColorAdjustment>,
+    recordHistory = false
+  ) => {
+    onUpdateLayer(
+      activeId,
+      (l) => ({
+        ...l,
+        colorAdjust: {
+          ...DEFAULT_COLOR_ADJUST,
+          ...(l.colorAdjust || {}),
+          ...patch,
+        },
+      }),
+      recordHistory
+    );
   };
 
   const currentHsl: HslShift = adj.hsl?.[activeHsl] || { h: 0, s: 0, l: 0 };
 
-  const updateHslChannel = (patch: Partial<HslShift>) => {
-    updateColorAdjust({
-      hsl: {
-        ...(adj.hsl || {}),
-        [activeHsl]: { ...currentHsl, ...patch },
+  const updateHslChannel = (patch: Partial<HslShift>, recordHistory = false) => {
+    updateColorAdjust(
+      {
+        hsl: {
+          ...(adj.hsl || {}),
+          [activeHsl]: { ...currentHsl, ...patch },
+        },
       },
-    });
+      recordHistory
+    );
   };
 
   const hasKeyframeNearPlayhead = (prop: AnimatableProperty) => {
-    const list = selectedLayer.keyframes[prop] || [];
+    const list = activeLayer.keyframes[prop] || [];
     return list.some((k) => Math.abs(k.timeMs - localTimeMs) <= 45);
   };
 
@@ -371,7 +424,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   }[] = [
     { key: 'x', label: t.posX, min: -900, max: 900, val: Math.round(currentTf.x) },
     { key: 'y', label: t.posY, min: -1200, max: 1200, val: Math.round(currentTf.y) },
-    { key: 'scale', label: t.scale, min: 10, max: 350, val: Math.round(currentTf.scale) },
+    { key: 'scale', label: t.scale, min: 10, max: 500, val: Math.round(currentTf.scale) },
     { key: 'rotation', label: t.rotation, min: -360, max: 360, val: Math.round(currentTf.rotation) },
     { key: 'opacity', label: t.opacity, min: 0, max: 100, val: Math.round(currentTf.opacity) },
     { key: 'blur', label: t.propBlur, min: 0, max: 40, val: Math.round(currentTf.blur ?? 0) },
@@ -803,7 +856,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <input
                         type="range"
                         min={0}
-                        max={30000}
+                        max={Math.max(60000, selectedLayer.durationMs)}
                         step={250}
                         value={selectedLayer.mediaOffsetMs}
                         onChange={(e) =>
@@ -857,11 +910,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       min={p.min}
                       max={p.max}
                       value={p.val}
+                      onInput={(e) =>
+                        onUpdateTransformProp(
+                          selectedLayer.id,
+                          p.key,
+                          Number((e.target as HTMLInputElement).value),
+                          false
+                        )
+                      }
                       onChange={(e) =>
                         onUpdateTransformProp(
                           selectedLayer.id,
                           p.key,
-                          Number(e.target.value)
+                          Number(e.target.value),
+                          false
                         )
                       }
                       className="w-full studio-slider"
@@ -922,6 +984,30 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {/* PRO COLOR GRADING TAB */}
         {tab === 'color' && (
           <div className="space-y-3.5">
+            {/* Target Video/Photo Clip Switcher */}
+            {visualMediaLayers.length > 0 && (
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                {visualMediaLayers.map((ml) => {
+                  const isTarget = ml.id === activeId;
+                  return (
+                    <button
+                      key={ml.id}
+                      type="button"
+                      onClick={() => onSelectLayer?.(ml.id)}
+                      className={`px-2 py-1 rounded text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                        isTarget
+                          ? 'bg-[#00C2CB]/20 text-[#00E5D1] border-[#00C2CB]/60'
+                          : 'bg-[#101012] text-zinc-400 border-white/[0.06] hover:text-zinc-200'
+                      }`}
+                    >
+                      {ml.type === 'video' ? '🎬 ' : '🖼️ '}
+                      {ml.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Pro Color Header Actions */}
             <div className="flex items-center justify-between gap-1.5">
               <button
@@ -939,7 +1025,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
               <button
                 type="button"
-                onClick={() => onApplyColorToAll(adj, selectedLayer.colorFilter)}
+                onClick={() => onApplyColorToAll(adj, activeLayer.colorFilter)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-300 cursor-pointer"
               >
                 <CopyCheck className="w-3 h-3 text-[#00E5D1]" />
@@ -949,11 +1035,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  onUpdateLayer(selectedLayer.id, (l) => ({
-                    ...l,
-                    colorFilter: 'none',
-                    colorAdjust: { ...DEFAULT_COLOR_ADJUST },
-                  }))
+                  onUpdateLayer(
+                    activeId,
+                    (l) => ({
+                      ...l,
+                      colorFilter: 'none',
+                      colorAdjust: { ...DEFAULT_COLOR_ADJUST },
+                    }),
+                    true
+                  )
                 }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] font-medium text-zinc-300 cursor-pointer"
               >
@@ -1000,7 +1090,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         key={pg.id}
                         type="button"
                         onClick={() =>
-                          updateColorAdjust({ ...DEFAULT_COLOR_ADJUST, ...pg.patch })
+                          updateColorAdjust(
+                            { ...DEFAULT_COLOR_ADJUST, ...pg.patch },
+                            true
+                          )
                         }
                         className="px-2 py-1.5 rounded bg-[#1C1C21] hover:bg-[#25252C] border border-white/[0.06] hover:border-[#00C2CB]/50 text-[11px] font-medium text-zinc-200 text-left cursor-pointer"
                       >
@@ -1024,8 +1117,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         min={cs.min}
                         max={cs.max}
                         value={cs.val}
+                        onInput={(e) =>
+                          updateColorAdjust(
+                            { [cs.key]: Number((e.target as HTMLInputElement).value) },
+                            false
+                          )
+                        }
                         onChange={(e) =>
-                          updateColorAdjust({ [cs.key]: Number(e.target.value) })
+                          updateColorAdjust({ [cs.key]: Number(e.target.value) }, false)
                         }
                         className="w-full studio-slider"
                       />
@@ -1102,8 +1201,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         min={-50}
                         max={50}
                         value={row.val}
+                        onInput={(e) =>
+                          updateHslChannel(
+                            { [row.key]: Number((e.target as HTMLInputElement).value) },
+                            false
+                          )
+                        }
                         onChange={(e) =>
-                          updateHslChannel({ [row.key]: Number(e.target.value) })
+                          updateHslChannel({ [row.key]: Number(e.target.value) }, false)
                         }
                         className="w-full studio-slider"
                       />
@@ -1136,8 +1241,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       min={0}
                       max={100}
                       value={item.val}
+                      onInput={(e) =>
+                        updateColorAdjust(
+                          { [item.key]: Number((e.target as HTMLInputElement).value) },
+                          false
+                        )
+                      }
                       onChange={(e) =>
-                        updateColorAdjust({ [item.key]: Number(e.target.value) })
+                        updateColorAdjust({ [item.key]: Number(e.target.value) }, false)
                       }
                       className="w-full studio-slider"
                     />
@@ -1159,7 +1270,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           type="color"
                           value={adj.shadowTintColor || '#0f2d4a'}
                           onChange={(e) =>
-                            updateColorAdjust({ shadowTintColor: e.target.value })
+                            updateColorAdjust({ shadowTintColor: e.target.value }, false)
                           }
                           className="w-6 h-5 rounded bg-transparent border border-white/[0.15] cursor-pointer"
                         />
@@ -1170,10 +1281,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       min={0}
                       max={100}
                       value={adj.shadowTintStrength ?? 0}
+                      onInput={(e) =>
+                        updateColorAdjust(
+                          {
+                            shadowTintStrength: Number(
+                              (e.target as HTMLInputElement).value
+                            ),
+                          },
+                          false
+                        )
+                      }
                       onChange={(e) =>
-                        updateColorAdjust({
-                          shadowTintStrength: Number(e.target.value),
-                        })
+                        updateColorAdjust(
+                          { shadowTintStrength: Number(e.target.value) },
+                          false
+                        )
                       }
                       className="w-full studio-slider"
                     />
@@ -1192,9 +1314,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           type="color"
                           value={adj.highlightTintColor || '#ffd29d'}
                           onChange={(e) =>
-                            updateColorAdjust({
-                              highlightTintColor: e.target.value,
-                            })
+                            updateColorAdjust(
+                              { highlightTintColor: e.target.value },
+                              false
+                            )
                           }
                           className="w-6 h-5 rounded bg-transparent border border-white/[0.15] cursor-pointer"
                         />
@@ -1205,10 +1328,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       min={0}
                       max={100}
                       value={adj.highlightTintStrength ?? 0}
+                      onInput={(e) =>
+                        updateColorAdjust(
+                          {
+                            highlightTintStrength: Number(
+                              (e.target as HTMLInputElement).value
+                            ),
+                          },
+                          false
+                        )
+                      }
                       onChange={(e) =>
-                        updateColorAdjust({
-                          highlightTintStrength: Number(e.target.value),
-                        })
+                        updateColorAdjust(
+                          { highlightTintStrength: Number(e.target.value) },
+                          false
+                        )
                       }
                       className="w-full studio-slider"
                     />
@@ -1229,13 +1363,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       key={cf.id}
                       type="button"
                       onClick={() =>
-                        onUpdateLayer(selectedLayer.id, (l) => ({
-                          ...l,
-                          colorFilter: cf.id,
-                        }))
+                        onUpdateLayer(
+                          activeId,
+                          (l) => ({
+                            ...l,
+                            colorFilter: cf.id,
+                          }),
+                          true
+                        )
                       }
                       className={`px-2.5 py-2 rounded text-[11px] font-medium text-left transition-colors cursor-pointer ${
-                        (selectedLayer.colorFilter || 'none') === cf.id
+                        (activeLayer.colorFilter || 'none') === cf.id
                           ? 'bg-[#00C2CB] text-[#091214] font-bold'
                           : 'bg-[#1C1C21] text-zinc-300 hover:bg-[#25252C]'
                       }`}

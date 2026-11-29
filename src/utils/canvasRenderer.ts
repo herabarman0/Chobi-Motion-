@@ -24,6 +24,8 @@ function getGradingCanvas(w: number, h: number): HTMLCanvasElement {
   return gradingCanvas;
 }
 
+const videoCallbacks = new Map<string, () => void>();
+
 export function getOrLoadImage(
   src: string,
   onLoaded?: () => void
@@ -31,7 +33,9 @@ export function getOrLoadImage(
   let img = imageCache.get(src);
   if (!img) {
     img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (!src.startsWith('blob:') && !src.startsWith('data:')) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => {
       onLoaded?.();
     };
@@ -45,20 +49,35 @@ export function getOrLoadVideo(
   src: string,
   onLoaded?: () => void
 ): HTMLVideoElement | null {
+  if (onLoaded) {
+    videoCallbacks.set(src, onLoaded);
+  }
   let vid = videoCache.get(src);
   if (!vid) {
     vid = document.createElement('video');
-    vid.crossOrigin = 'anonymous';
+    if (!src.startsWith('blob:') && !src.startsWith('data:')) {
+      vid.crossOrigin = 'anonymous';
+    }
     vid.muted = true;
     vid.playsInline = true;
     vid.preload = 'auto';
+    vid.onloadedmetadata = () => {
+      if (vid && vid.currentTime === 0) {
+        vid.currentTime = 0.001;
+      }
+      videoCallbacks.get(src)?.();
+    };
     vid.onloadeddata = () => {
-      onLoaded?.();
+      videoCallbacks.get(src)?.();
+    };
+    vid.oncanplay = () => {
+      videoCallbacks.get(src)?.();
     };
     vid.onseeked = () => {
-      onLoaded?.();
+      videoCallbacks.get(src)?.();
     };
     vid.src = src;
+    vid.load();
     videoCache.set(src, vid);
   }
   return vid.readyState >= 2 ? vid : null;
@@ -554,96 +573,276 @@ function hasActiveHsl(adj?: ColorAdjustment): boolean {
   });
 }
 
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return [0, 0, 0];
+  return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255];
+}
+
+function hasAnyColorAdjust(
+  adj?: ColorAdjustment,
+  colorFilter?: ColorFilterPreset
+): boolean {
+  if (colorFilter && colorFilter !== 'none') return true;
+  if (!adj) return false;
+  return (
+    (adj.exposure || 0) !== 0 ||
+    (adj.brightness || 0) !== 0 ||
+    (adj.contrast || 0) !== 0 ||
+    (adj.highlights || 0) !== 0 ||
+    (adj.shadows || 0) !== 0 ||
+    (adj.saturation || 0) !== 0 ||
+    (adj.vibrance || 0) !== 0 ||
+    (adj.temperature || 0) !== 0 ||
+    (adj.tint || 0) !== 0 ||
+    (adj.hue || 0) !== 0 ||
+    (adj.sharpen || 0) > 0 ||
+    (adj.fade || 0) > 0 ||
+    (adj.shadowTintStrength || 0) > 0 ||
+    (adj.highlightTintStrength || 0) > 0 ||
+    hasActiveHsl(adj)
+  );
+}
+
 function applyPixelColorGrading(
   imgData: ImageData,
-  adj: ColorAdjustment
+  adj: ColorAdjustment | undefined,
+  colorFilter?: ColorFilterPreset,
+  extraColorAdjust?: { brightDelta: number; contrastDelta: number; satDelta: number }
 ) {
   const data = imgData.data;
   const w = imgData.width;
   const h = imgData.height;
 
-  const shadows = adj.shadows || 0;
-  const highlights = adj.highlights || 0;
-  const vibrance = adj.vibrance || 0;
-  const sharpen = adj.sharpen || 0;
-  const hslEnabled = hasActiveHsl(adj);
+  const exposure = adj?.exposure || 0;
+  const brightness = (adj?.brightness || 0) + (extraColorAdjust?.brightDelta || 0);
+  const contrast = (adj?.contrast || 0) + (extraColorAdjust?.contrastDelta || 0);
+  const shadows = adj?.shadows || 0;
+  const highlights = adj?.highlights || 0;
+  const saturation = (adj?.saturation || 0) + (extraColorAdjust?.satDelta || 0);
+  const vibrance = adj?.vibrance || 0;
+  const temperature = adj?.temperature || 0;
+  const tint = adj?.tint || 0;
+  const globalHue = adj?.hue || 0;
+  const sharpen = adj?.sharpen || 0;
+  const fade = adj?.fade || 0;
+  const shadowTintStr = (adj?.shadowTintStrength || 0) / 100;
+  const [stR, stG, stB] = parseHexRgb(adj?.shadowTintColor || '#0f2d4a');
+  const highlightTintStr = (adj?.highlightTintStrength || 0) / 100;
+  const [htR, htG, htB] = parseHexRgb(adj?.highlightTintColor || '#ffd29d');
 
+  const hslEnabled = hasActiveHsl(adj);
   const activeChannels = hslEnabled
     ? HSL_CHANNEL_CENTERS.map((meta) => ({
         ...meta,
-        shift: adj.hsl?.[meta.id] || { h: 0, s: 0, l: 0 },
+        shift: adj?.hsl?.[meta.id] || { h: 0, s: 0, l: 0 },
       })).filter(
         (c) => c.shift.h !== 0 || c.shift.s !== 0 || c.shift.l !== 0
       )
     : [];
 
-  if (shadows !== 0 || highlights !== 0 || vibrance !== 0 || hslEnabled) {
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] === 0) continue;
-      let r = data[i] / 255;
-      let g = data[i + 1] / 255;
-      let b = data[i + 2] / 255;
+  const expMult = exposure !== 0 ? Math.pow(2, exposure / 30) : 1;
+  const bNorm = brightness / 50;
+  const bScale = 1 + bNorm * 0.42;
+  const bLift = bNorm * 0.08;
+  const cNorm = contrast / 50;
+  const cFactor = cNorm >= 0 ? 1 + cNorm * 1.15 : Math.max(0.25, 1 + cNorm * 0.72);
+  const satMult = Math.max(0, 1 + saturation / 100);
+  const tempNorm = temperature / 50;
+  const tintNorm = tint / 50;
+  const fadeAmt = (fade / 100) * 0.38;
+  const fadeFloor = (fade / 100) * 0.14;
 
-      // Shadows & Highlights tonal recovery
-      if (shadows !== 0 || highlights !== 0) {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        let delta = 0;
-        if (shadows !== 0) {
-          const sw = Math.pow(Math.max(0, 1 - lum * 1.65), 1.5);
-          delta += (shadows / 50) * 0.32 * sw;
-        }
-        if (highlights !== 0) {
-          const hw = Math.pow(Math.max(0, (lum - 0.35) / 0.65), 1.5);
-          delta += (highlights / 50) * 0.32 * hw;
-        }
-        if (delta !== 0) {
-          r = Math.max(0, Math.min(1, r + delta));
-          g = Math.max(0, Math.min(1, g + delta));
-          b = Math.max(0, Math.min(1, b + delta));
-        }
-      }
+  const lut = colorFilter && colorFilter !== 'none' ? colorFilter : null;
+  const needHslPass =
+    globalHue !== 0 ||
+    activeChannels.length > 0 ||
+    lut === 'emeraldNight' ||
+    lut === 'cyberCool' ||
+    lut === 'roseVintage';
 
-      // Smart Vibrance (boosts muted hues without clipping saturated tones)
-      if (vibrance !== 0) {
-        const max = Math.max(r, g, b);
-        const avg = (r + g + b) / 3;
-        const sat = max - Math.min(r, g, b);
-        const amt = ((vibrance / 100) * 1.1) * (1 - sat);
-        r = Math.max(0, Math.min(1, r + (r - avg) * amt));
-        g = Math.max(0, Math.min(1, g + (g - avg) * amt));
-        b = Math.max(0, Math.min(1, b + (b - avg) * amt));
-      }
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue;
+    let r = data[i] / 255;
+    let g = data[i + 1] / 255;
+    let b = data[i + 2] / 255;
 
-      // 7-Channel Pro HSL Mixer
-      if (activeChannels.length > 0) {
-        let [hue, sat, lum] = rgbToHsl(r, g, b);
-        if (sat > 0.03) {
-          let dh = 0;
-          let ds = 0;
-          let dl = 0;
-          for (const ch of activeChannels) {
-            let diff = Math.abs(hue - ch.center);
-            if (diff > 180) diff = 360 - diff;
-            if (diff < ch.width) {
-              const weight = 0.5 * (1 + Math.cos((Math.PI * diff) / ch.width));
-              dh += (ch.shift.h / 50) * 35 * weight;
-              ds += (ch.shift.s / 50) * 0.55 * weight;
-              dl += (ch.shift.l / 50) * 0.32 * weight;
-            }
-          }
-          if (dh !== 0 || ds !== 0 || dl !== 0) {
-            hue = (hue + dh + 360) % 360;
-            sat = Math.max(0, Math.min(1, sat + ds * sat + (ds > 0 ? ds * 0.25 : 0)));
-            lum = Math.max(0, Math.min(1, lum + dl));
-            [r, g, b] = hslToRgb(hue, sat, lum);
-          }
-        }
-      }
-
-      data[i] = Math.round(r * 255);
-      data[i + 1] = Math.round(g * 255);
-      data[i + 2] = Math.round(b * 255);
+    // 1. Exposure + Brightness
+    if (expMult !== 1) {
+      r *= expMult;
+      g *= expMult;
+      b *= expMult;
     }
+    if (brightness !== 0) {
+      r = r * bScale + bLift;
+      g = g * bScale + bLift;
+      b = b * bScale + bLift;
+    }
+
+    // 2. Contrast
+    if (contrast !== 0) {
+      r = (r - 0.5) * cFactor + 0.5;
+      g = (g - 0.5) * cFactor + 0.5;
+      b = (b - 0.5) * cFactor + 0.5;
+    }
+
+    r = r < 0 ? 0 : r > 1 ? 1 : r;
+    g = g < 0 ? 0 : g > 1 ? 1 : g;
+    b = b < 0 ? 0 : b > 1 ? 1 : b;
+
+    // 3. Shadows & Highlights recovery
+    if (shadows !== 0 || highlights !== 0) {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      let delta = 0;
+      if (shadows !== 0) {
+        const sw = Math.pow(Math.max(0, 1 - lum * 1.65), 1.5);
+        delta += (shadows / 50) * 0.34 * sw;
+      }
+      if (highlights !== 0) {
+        const hw = Math.pow(Math.max(0, (lum - 0.35) / 0.65), 1.5);
+        delta += (highlights / 50) * 0.34 * hw;
+      }
+      if (delta !== 0) {
+        r = Math.max(0, Math.min(1, r + delta));
+        g = Math.max(0, Math.min(1, g + delta));
+        b = Math.max(0, Math.min(1, b + delta));
+      }
+    }
+
+    // 4. Temperature & Tint
+    if (tempNorm !== 0) {
+      r = Math.max(0, Math.min(1, r + tempNorm * 0.16));
+      b = Math.max(0, Math.min(1, b - tempNorm * 0.16));
+    }
+    if (tintNorm !== 0) {
+      g = Math.max(0, Math.min(1, g - tintNorm * 0.13));
+      r = Math.max(0, Math.min(1, r + tintNorm * 0.06));
+      b = Math.max(0, Math.min(1, b + tintNorm * 0.06));
+    }
+
+    // 5. Saturation & Smart Vibrance
+    if (saturation !== 0) {
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      r = Math.max(0, Math.min(1, lum + (r - lum) * satMult));
+      g = Math.max(0, Math.min(1, lum + (g - lum) * satMult));
+      b = Math.max(0, Math.min(1, lum + (b - lum) * satMult));
+    }
+    if (vibrance !== 0) {
+      const max = Math.max(r, g, b);
+      const avg = (r + g + b) / 3;
+      const sat = max - Math.min(r, g, b);
+      const amt = ((vibrance / 100) * 1.15) * (1 - sat);
+      r = Math.max(0, Math.min(1, r + (r - avg) * amt));
+      g = Math.max(0, Math.min(1, g + (g - avg) * amt));
+      b = Math.max(0, Math.min(1, b + (b - avg) * amt));
+    }
+
+    // 6. LUT Preset Color Grades (cross-browser pixel accurate)
+    if (lut) {
+      if (lut === 'tealOrange') {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const sh = Math.max(0, 1 - lum * 1.3);
+        const hi = Math.max(0, (lum - 0.35) / 0.65);
+        r = Math.max(0, Math.min(1, (r - 0.5) * 1.12 + 0.5 + hi * 0.12 - sh * 0.05));
+        g = Math.max(0, Math.min(1, (g - 0.5) * 1.1 + 0.5 + sh * 0.04 + hi * 0.04));
+        b = Math.max(0, Math.min(1, (b - 0.5) * 1.12 + 0.5 + sh * 0.12 - hi * 0.09));
+      } else if (lut === 'warmSunset') {
+        r = Math.min(1, r * 1.12 + 0.03);
+        g = Math.min(1, g * 1.03);
+        b = Math.max(0, b * 0.84);
+      } else if (lut === 'goldenFilm') {
+        r = Math.min(1, (r - 0.5) * 1.08 + 0.5 + 0.06);
+        g = Math.min(1, (g - 0.5) * 1.06 + 0.5 + 0.02);
+        b = Math.max(0, (b - 0.5) * 1.06 + 0.5 - 0.08);
+      } else if (lut === 'vividPop') {
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = Math.max(0, Math.min(1, (lum + (r - lum) * 1.42 - 0.5) * 1.15 + 0.5));
+        g = Math.max(0, Math.min(1, (lum + (g - lum) * 1.42 - 0.5) * 1.15 + 0.5));
+        b = Math.max(0, Math.min(1, (lum + (b - lum) * 1.42 - 0.5) * 1.15 + 0.5));
+      } else if (lut === 'noir') {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const n = Math.max(0, Math.min(1, (lum - 0.5) * 1.38 + 0.48));
+        r = n;
+        g = n;
+        b = Math.min(1, n * 1.03);
+      }
+    }
+
+    // 7. Global Hue + 7-Channel HSL Mixer + HSL-based LUTs
+    if (needHslPass) {
+      let [hue, sat, lum] = rgbToHsl(r, g, b);
+      if (globalHue !== 0) {
+        hue = (hue + globalHue + 360) % 360;
+      }
+      if (lut === 'emeraldNight') {
+        hue = (hue + 14) % 360;
+        sat = Math.min(1, sat * 1.12);
+        lum = Math.max(0, Math.min(1, (lum - 0.5) * 1.14 + 0.5));
+      } else if (lut === 'cyberCool') {
+        hue = (hue - 18 + 360) % 360;
+        sat = Math.min(1, sat * 1.24);
+        lum = Math.max(0, Math.min(1, (lum - 0.5) * 1.18 + 0.5));
+      } else if (lut === 'roseVintage') {
+        hue = (hue - 10 + 360) % 360;
+        sat = Math.min(1, sat * 0.92);
+        lum = Math.max(0, Math.min(1, lum * 0.94 + 0.05));
+      }
+      if (sat > 0.03 && activeChannels.length > 0) {
+        let dh = 0;
+        let ds = 0;
+        let dl = 0;
+        for (const ch of activeChannels) {
+          let diff = Math.abs(hue - ch.center);
+          if (diff > 180) diff = 360 - diff;
+          if (diff < ch.width) {
+            const weight = 0.5 * (1 + Math.cos((Math.PI * diff) / ch.width));
+            dh += (ch.shift.h / 50) * 35 * weight;
+            ds += (ch.shift.s / 50) * 0.55 * weight;
+            dl += (ch.shift.l / 50) * 0.32 * weight;
+          }
+        }
+        if (dh !== 0 || ds !== 0 || dl !== 0) {
+          hue = (hue + dh + 360) % 360;
+          sat = Math.max(0, Math.min(1, sat + ds * sat + (ds > 0 ? ds * 0.25 : 0)));
+          lum = Math.max(0, Math.min(1, lum + dl));
+        }
+      }
+      [r, g, b] = hslToRgb(hue, sat, lum);
+    }
+
+    // 8. Split Toning & Matte Fade
+    if (shadowTintStr > 0 || highlightTintStr > 0) {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (shadowTintStr > 0) {
+        const sw = Math.pow(Math.max(0, 1 - lum * 1.2), 1.6) * shadowTintStr * 0.55;
+        r = r * (1 - sw) + stR * sw;
+        g = g * (1 - sw) + stG * sw;
+        b = b * (1 - sw) + stB * sw;
+      }
+      if (highlightTintStr > 0) {
+        const hw = Math.pow(Math.max(0, lum), 1.6) * highlightTintStr * 0.55;
+        r = r * (1 - hw) + htR * hw;
+        g = g * (1 - hw) + htG * hw;
+        b = b * (1 - hw) + htB * hw;
+      }
+    }
+    if (fadeAmt > 0) {
+      r = r * (1 - fadeAmt) + fadeFloor;
+      g = g * (1 - fadeAmt) + fadeFloor;
+      b = b * (1 - fadeAmt) + fadeFloor;
+    }
+
+    data[i] = r <= 0 ? 0 : r >= 1 ? 255 : Math.round(r * 255);
+    data[i + 1] = g <= 0 ? 0 : g >= 1 ? 255 : Math.round(g * 255);
+    data[i + 2] = b <= 0 ? 0 : b >= 1 ? 255 : Math.round(b * 255);
   }
 
   // Fast 4-neighbor Unsharp Mask / Sharpen
@@ -816,6 +1015,9 @@ export function renderProjectFrame(
     let glowColor = '#00e5d1';
     let rgbSplitPx = 0;
 
+    let effColorBright = 0;
+    let effColorContrast = 0;
+    let effColorSat = 0;
     const exposureMult = adj?.exposure ? Math.pow(2, adj.exposure / 36) : 1;
     let brightness = (100 + (adj?.brightness || 0)) * exposureMult;
     let contrast = 100 + (adj?.contrast || 0);
@@ -868,9 +1070,15 @@ export function renderProjectFrame(
       } else if (eff.type === 'rgbSplit') {
         rgbSplitPx = eff.intensity * 0.35;
       } else if (eff.type === 'colorAdjust') {
-        brightness += (eff.intensity - 50) * 0.6;
-        contrast += (eff.speed - 3) * 8;
-        saturate += (eff.paramA - 50) * 0.8;
+        const bd = (eff.intensity - 50) * 0.6;
+        const cd = (eff.speed - 3) * 8;
+        const sd = (eff.paramA - 50) * 0.8;
+        effColorBright += bd;
+        effColorContrast += cd;
+        effColorSat += sd;
+        brightness += bd;
+        contrast += cd;
+        saturate += sd;
       } else if (eff.type === 'flash') {
         const phase = (localSec * Math.max(0.5, eff.speed)) % 1;
         const spike = phase < 0.22 ? 1 - phase / 0.22 : 0;
@@ -929,29 +1137,40 @@ export function renderProjectFrame(
       ctx.clip();
     }
 
-    const filterParts: string[] = bypassColor
-      ? []
-      : [...getColorFilterCss(layer.colorFilter)];
-    if (blurPx > 0.2) filterParts.push(`blur(${blurPx.toFixed(1)}px)`);
-    if (Math.round(brightness) !== 100) {
-      filterParts.push(`brightness(${Math.max(15, brightness).toFixed(0)}%)`);
-    }
-    if (Math.round(contrast) !== 100) {
-      filterParts.push(`contrast(${Math.max(20, contrast).toFixed(0)}%)`);
-    }
-    if (Math.round(saturate) !== 100) {
-      filterParts.push(`saturate(${Math.max(0, saturate).toFixed(0)}%)`);
-    }
-    if (Math.round(hueShift) !== 0) {
-      filterParts.push(`hue-rotate(${Math.round(hueShift)}deg)`);
-    }
-    if (vhsIntensity > 0) {
-      filterParts.push(`sepia(${Math.round(vhsIntensity * 0.25)}%)`);
-      filterParts.push(`contrast(${Math.round(100 + vhsIntensity * 0.25)}%)`);
-    }
-    if (filterParts.length > 0) {
-      ctx.filter = filterParts.join(' ');
-    }
+    const activeFilter = bypassColor ? 'none' : layer.colorFilter;
+    const hasEffectColor =
+      effColorBright !== 0 || effColorContrast !== 0 || effColorSat !== 0;
+    const canPixelGrade =
+      layer.type === 'image' || layer.type === 'video' || layer.type === 'shape';
+    const needsPixelGrade =
+      canPixelGrade &&
+      ((!bypassColor && hasAnyColorAdjust(adj, activeFilter)) || hasEffectColor);
+
+    const buildCssFilter = (includeColor: boolean) => {
+      const parts: string[] = includeColor && !bypassColor
+        ? [...getColorFilterCss(layer.colorFilter)]
+        : [];
+      if (blurPx > 0.2) parts.push(`blur(${blurPx.toFixed(1)}px)`);
+      if (includeColor) {
+        if (Math.round(brightness) !== 100) {
+          parts.push(`brightness(${Math.max(15, brightness).toFixed(0)}%)`);
+        }
+        if (Math.round(contrast) !== 100) {
+          parts.push(`contrast(${Math.max(20, contrast).toFixed(0)}%)`);
+        }
+        if (Math.round(saturate) !== 100) {
+          parts.push(`saturate(${Math.max(0, saturate).toFixed(0)}%)`);
+        }
+        if (Math.round(hueShift) !== 0) {
+          parts.push(`hue-rotate(${Math.round(hueShift)}deg)`);
+        }
+      }
+      if (vhsIntensity > 0) {
+        parts.push(`sepia(${Math.round(vhsIntensity * 0.25)}%)`);
+        parts.push(`contrast(${Math.round(100 + vhsIntensity * 0.25)}%)`);
+      }
+      return parts.length > 0 ? parts.join(' ') : 'none';
+    };
 
     if (glowBlur > 0) {
       ctx.shadowColor = glowColor;
@@ -1056,24 +1275,17 @@ export function renderProjectFrame(
       }
     };
 
-    const needsPixelGrade =
-      !bypassColor &&
-      adj !== undefined &&
-      ((adj.highlights || 0) !== 0 ||
-        (adj.shadows || 0) !== 0 ||
-        (adj.vibrance || 0) !== 0 ||
-        (adj.sharpen || 0) > 0 ||
-        hasActiveHsl(adj));
+    let pixelGradedSucceeded = false;
 
     const drawSinglePass = () => {
-      if (needsPixelGrade && adj && (layer.type === 'image' || layer.type === 'video' || layer.type === 'shape')) {
+      if (needsPixelGrade) {
         const box = getLayerDrawBox(layer, W, H);
-        const maxSide = options.isExport ? 1920 : 460;
+        const maxSide = options.isExport ? 1280 : 420;
         const scale = Math.min(1, maxSide / Math.max(1, box.w, box.h));
         const gw = Math.max(2, Math.round(box.w * scale));
         const gh = Math.max(2, Math.round(box.h * scale));
         const gCanvas = getGradingCanvas(gw, gh);
-        const gCtx = gCanvas.getContext('2d');
+        const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
         if (gCtx) {
           gCtx.save();
           gCtx.clearRect(0, 0, gw, gh);
@@ -1084,15 +1296,22 @@ export function renderProjectFrame(
 
           try {
             const imgData = gCtx.getImageData(0, 0, gw, gh);
-            applyPixelColorGrading(imgData, adj);
+            applyPixelColorGrading(imgData, adj, activeFilter, {
+              brightDelta: effColorBright,
+              contrastDelta: effColorContrast,
+              satDelta: effColorSat,
+            });
             gCtx.putImageData(imgData, 0, 0);
+            ctx.filter = buildCssFilter(false);
             ctx.drawImage(gCanvas, -box.w / 2, -box.h / 2, box.w, box.h);
+            pixelGradedSucceeded = true;
             return;
           } catch {
-            // CORS fallback if external asset taints canvas
+            // Fallback to CSS filter if external image taints canvas
           }
         }
       }
+      ctx.filter = buildCssFilter(true);
       drawLayerRaw(ctx);
     };
 
@@ -1164,14 +1383,15 @@ export function renderProjectFrame(
       }
     }
 
-    // Pro Temperature / Tint / Split Toning / Matte Fade / Grain passes
+    // Fallback composite passes ONLY if pixel grading didn't run (e.g. tainted external CORS image or text layer) + Grain overlay
     if (
       !bypassColor &&
-      (temperature !== 0 ||
-        tint !== 0 ||
-        fadeVal > 0 ||
-        shadowTintStr > 0 ||
-        highlightTintStr > 0 ||
+      ((!pixelGradedSucceeded &&
+        (temperature !== 0 ||
+          tint !== 0 ||
+          fadeVal > 0 ||
+          shadowTintStr > 0 ||
+          highlightTintStr > 0)) ||
         adjGrain > 0)
     ) {
       const box = getLayerDrawBox(layer, W, H);
@@ -1188,39 +1408,41 @@ export function renderProjectFrame(
         );
         ctx.clip();
       }
-      if (temperature !== 0) {
-        ctx.globalCompositeOperation = 'soft-light';
-        ctx.fillStyle =
-          temperature > 0
-            ? `rgba(255, 168, 76, ${(temperature / 50) * 0.44})`
-            : `rgba(80, 175, 255, ${(-temperature / 50) * 0.44})`;
-        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
-      }
-      if (tint !== 0) {
-        ctx.globalCompositeOperation = 'soft-light';
-        ctx.fillStyle =
-          tint > 0
-            ? `rgba(235, 95, 210, ${(tint / 50) * 0.38})`
-            : `rgba(72, 220, 130, ${(-tint / 50) * 0.38})`;
-        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
-      }
-      if (shadowTintStr > 0) {
-        ctx.globalCompositeOperation = 'lighten';
-        ctx.fillStyle = hexToRgba(shadowTintCol, (shadowTintStr / 100) * 0.35);
-        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
-      }
-      if (highlightTintStr > 0) {
-        ctx.globalCompositeOperation = 'soft-light';
-        ctx.fillStyle = hexToRgba(
-          highlightTintCol,
-          (highlightTintStr / 100) * 0.4
-        );
-        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
-      }
-      if (fadeVal > 0) {
-        ctx.globalCompositeOperation = 'lighten';
-        ctx.fillStyle = `rgba(38, 42, 54, ${(fadeVal / 100) * 0.52})`;
-        ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+      if (!pixelGradedSucceeded) {
+        if (temperature !== 0) {
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.fillStyle =
+            temperature > 0
+              ? `rgba(255, 168, 76, ${(temperature / 50) * 0.44})`
+              : `rgba(80, 175, 255, ${(-temperature / 50) * 0.44})`;
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+        }
+        if (tint !== 0) {
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.fillStyle =
+            tint > 0
+              ? `rgba(235, 95, 210, ${(tint / 50) * 0.38})`
+              : `rgba(72, 220, 130, ${(-tint / 50) * 0.38})`;
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+        }
+        if (shadowTintStr > 0) {
+          ctx.globalCompositeOperation = 'lighten';
+          ctx.fillStyle = hexToRgba(shadowTintCol, (shadowTintStr / 100) * 0.35);
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+        }
+        if (highlightTintStr > 0) {
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.fillStyle = hexToRgba(
+            highlightTintCol,
+            (highlightTintStr / 100) * 0.4
+          );
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+        }
+        if (fadeVal > 0) {
+          ctx.globalCompositeOperation = 'lighten';
+          ctx.fillStyle = `rgba(38, 42, 54, ${(fadeVal / 100) * 0.52})`;
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+        }
       }
       if (adjGrain > 0) {
         ctx.globalCompositeOperation = 'overlay';

@@ -1,12 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Layers, Sliders, Film, LayoutTemplate, FolderOpen } from 'lucide-react';
+import {
+  Layers,
+  Sliders,
+  Film,
+  FolderOpen,
+  SunMedium,
+} from 'lucide-react';
 import { CanvasStage } from './components/CanvasStage';
-import { CapCutLeftPanel } from './components/CapCutLeftPanel';
+import { CapCutLeftPanel, CapCutRailTab } from './components/CapCutLeftPanel';
 import { ExportModal } from './components/ExportModal';
 import { ActiveModal, HeaderBar } from './components/HeaderBar';
 import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { ProjectsModal } from './components/ProjectsModal';
-import { KeyframePresetId, RightInspector } from './components/RightInspector';
+import {
+  InspectorTab,
+  KeyframePresetId,
+  RightInspector,
+} from './components/RightInspector';
 import { TemplatesModal } from './components/TemplatesModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
@@ -81,6 +91,33 @@ function isImageFile(file: File): boolean {
   return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name);
 }
 
+function readVideoDurationMs(url: string): Promise<number> {
+  return new Promise((resolve) => {
+    const vid = document.createElement('video');
+    let settled = false;
+    const done = (ms: number) => {
+      if (settled) return;
+      settled = true;
+      vid.src = '';
+      resolve(ms);
+    };
+    const timer = window.setTimeout(() => done(15000), 4000);
+    vid.preload = 'metadata';
+    vid.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0
+        ? Math.round(vid.duration * 1000)
+        : 15000;
+      done(Math.max(1000, Math.min(1800000, dur)));
+    };
+    vid.onerror = () => {
+      window.clearTimeout(timer);
+      done(15000);
+    };
+    vid.src = url;
+  });
+}
+
 export default function App() {
   const [lang, setLang] = useState<Language>('bn');
   const [project, setProject] = useState<Project>(() => createBlankProject('bn'));
@@ -98,9 +135,11 @@ export default function App() {
   const [compareOriginal, setCompareOriginal] = useState(false);
 
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
-  const [mobilePanel, setMobilePanel] = useState<'canvas' | 'layers' | 'inspector'>(
-    'canvas'
+  const [mobilePane, setMobilePane] = useState<'timeline' | 'media' | 'edit'>(
+    'timeline'
   );
+  const [leftRail, setLeftRail] = useState<CapCutRailTab>('media');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('basic');
 
   const [savedProjects, setSavedProjects] = useState<Project[]>(() => {
     try {
@@ -379,6 +418,7 @@ export default function App() {
       if (isImageFile(file)) {
         handleAddImageLayer(url, file.name.replace(/\.[^.]+$/, ''));
       } else if (isVideoFile(file)) {
+        const videoDurMs = await readVideoDurationMs(url);
         const layer: VideoLayer = {
           id: `vid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           name: file.name.replace(/\.[^.]+$/, ''),
@@ -393,14 +433,19 @@ export default function App() {
           visible: true,
           locked: false,
           startTimeMs: 0,
-          durationMs: project.durationMs,
+          durationMs: videoDurMs,
           blendMode: 'source-over',
           cornerRadius: 0,
           transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
           keyframes: {},
           effects: [],
         };
-        commitProject((p) => ({ ...p, layers: [...p.layers, layer] }));
+        commitProject((p) => ({
+          ...p,
+          durationMs:
+            p.layers.length === 0 ? videoDurMs : Math.max(p.durationMs, videoDurMs),
+          layers: [...p.layers, layer],
+        }));
         setSelectedLayerId(layer.id);
       } else if (isAudioFile(file)) {
         const { durationMs, waveform } = await decodePhoneAudioFile(file, url);
@@ -491,6 +536,7 @@ export default function App() {
 
     commitProject((p) => ({ ...p, layers: [...p.layers, base] }));
     setSelectedLayerId(base.id);
+    setInspectorTab('basic');
   };
 
   const handleAddShape = (kind: ShapeKind) => {
@@ -563,11 +609,18 @@ export default function App() {
     }));
   };
 
-  const updateLayerById = (layerId: string, updater: (l: Layer) => Layer) => {
-    commitProject((p) => ({
-      ...p,
-      layers: p.layers.map((l) => (l.id === layerId ? updater(l) : l)),
-    }));
+  const updateLayerById = (
+    layerId: string,
+    updater: (l: Layer) => Layer,
+    recordHistory = true
+  ) => {
+    commitProject(
+      (p) => ({
+        ...p,
+        layers: p.layers.map((l) => (l.id === layerId ? updater(l) : l)),
+      }),
+      recordHistory
+    );
   };
 
   const handleApplyColorToAll = (
@@ -618,8 +671,30 @@ export default function App() {
     }));
   };
 
+  const findPreferredColorLayerId = () => {
+    if (
+      selectedLayer &&
+      (selectedLayer.type === 'video' || selectedLayer.type === 'image')
+    ) {
+      return selectedLayer.id;
+    }
+    const activeVideo = project.layers.find(
+      (l) =>
+        l.type === 'video' &&
+        playheadMs >= l.startTimeMs &&
+        playheadMs <= l.startTimeMs + l.durationMs
+    );
+    if (activeVideo) return activeVideo.id;
+    const anyVideo = project.layers.find((l) => l.type === 'video');
+    if (anyVideo) return anyVideo.id;
+    const anyImage = [...project.layers]
+      .reverse()
+      .find((l) => l.type === 'image');
+    return anyImage?.id || project.layers[0]?.id || null;
+  };
+
   const handleApplyFilterToSelected = (filter: ColorFilterPreset) => {
-    const targetId = selectedLayerId || project.layers[0]?.id;
+    const targetId = findPreferredColorLayerId();
     if (!targetId) return;
     setSelectedLayerId(targetId);
     updateLayerById(targetId, (l) => ({
@@ -808,54 +883,58 @@ export default function App() {
 
   const handleUpdateTransformProps = (
     layerId: string,
-    updates: Partial<Record<AnimatableProperty, number>>
+    updates: Partial<Record<AnimatableProperty, number>>,
+    recordHistory = true
   ) => {
-    commitProject((p) => ({
-      ...p,
-      layers: p.layers.map((l) => {
-        if (l.id !== layerId) return l;
-        const localTime = Math.max(
-          0,
-          Math.min(l.durationMs, Math.round(playheadMs - l.startTimeMs))
-        );
-        const nextTransform = { ...l.transform };
-        const nextKeyframes = { ...l.keyframes };
+    commitProject(
+      (p) => ({
+        ...p,
+        layers: p.layers.map((l) => {
+          if (l.id !== layerId) return l;
+          const localTime = Math.max(
+            0,
+            Math.min(l.durationMs, Math.round(playheadMs - l.startTimeMs))
+          );
+          const nextTransform = { ...l.transform };
+          const nextKeyframes = { ...l.keyframes };
 
-        (Object.keys(updates) as AnimatableProperty[]).forEach((prop) => {
-          const val = updates[prop];
-          if (val === undefined) return;
-          const kfs = nextKeyframes[prop] || [];
-          if (kfs.length > 0 || autoKeyframe) {
-            const nearIdx = kfs.findIndex(
-              (k) => Math.abs(k.timeMs - localTime) <= 45
-            );
-            if (nearIdx >= 0) {
-              nextKeyframes[prop] = kfs.map((k, idx) =>
-                idx === nearIdx ? { ...k, value: val } : k
+          (Object.keys(updates) as AnimatableProperty[]).forEach((prop) => {
+            const val = updates[prop];
+            if (val === undefined) return;
+            const kfs = nextKeyframes[prop] || [];
+            if (kfs.length > 0 || autoKeyframe) {
+              const nearIdx = kfs.findIndex(
+                (k) => Math.abs(k.timeMs - localTime) <= 45
               );
+              if (nearIdx >= 0) {
+                nextKeyframes[prop] = kfs.map((k, idx) =>
+                  idx === nearIdx ? { ...k, value: val } : k
+                );
+              } else {
+                const added: Keyframe = {
+                  id: `kf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  timeMs: localTime,
+                  value: val,
+                  easing: { ...EASING_PRESETS.alightSnap.curve },
+                };
+                nextKeyframes[prop] = [...kfs, added].sort(
+                  (a, b) => a.timeMs - b.timeMs
+                );
+              }
             } else {
-              const added: Keyframe = {
-                id: `kf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                timeMs: localTime,
-                value: val,
-                easing: { ...EASING_PRESETS.alightSnap.curve },
-              };
-              nextKeyframes[prop] = [...kfs, added].sort(
-                (a, b) => a.timeMs - b.timeMs
-              );
+              nextTransform[prop] = val;
             }
-          } else {
-            nextTransform[prop] = val;
-          }
-        });
+          });
 
-        return {
-          ...l,
-          transform: nextTransform,
-          keyframes: nextKeyframes,
-        };
+          return {
+            ...l,
+            transform: nextTransform,
+            keyframes: nextKeyframes,
+          };
+        }),
       }),
-    }));
+      recordHistory
+    );
   };
 
   const handleUpdateSegmentCurve = (
@@ -961,6 +1040,20 @@ export default function App() {
     setSelectedLayerId(secondHalf.id);
   };
 
+  const handleFitDurationToClips = () => {
+    const maxLayerEnd = project.layers.reduce(
+      (max, l) => Math.max(max, l.startTimeMs + l.durationMs),
+      0
+    );
+    const maxAudioEnd = project.audioTracks.reduce(
+      (max, a) => Math.max(max, a.startTimeMs + a.durationMs),
+      0
+    );
+    const targetMs = Math.max(2000, maxLayerEnd || maxAudioEnd || project.durationMs);
+    commitProject((p) => ({ ...p, durationMs: Math.min(1800000, targetMs) }));
+    setPlayheadMs((prev) => Math.min(prev, targetMs));
+  };
+
   const t = TRANSLATIONS[lang];
 
   return (
@@ -982,26 +1075,37 @@ export default function App() {
         onChangeDuration={(durationMs) =>
           commitProject((p) => ({ ...p, durationMs }))
         }
+        onFitDurationToClips={handleFitDurationToClips}
         onSaveLocal={handleSaveLocal}
         onExportJson={handleExportJson}
         onImportJson={handleLoadProject}
         saveStatusText={saveStatusText}
       />
 
-      {/* CapCut 4-Panel Workstation */}
+      {/* CapCut 4-Panel Workstation (Mobile always keeps live Canvas visible at top!) */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[310px_1fr_325px] overflow-hidden">
+        <div
+          className={`${
+            mobilePane === 'timeline'
+              ? 'h-[41vh] min-h-[215px] shrink-0 lg:h-auto lg:flex-1'
+              : 'flex-1 min-h-0'
+          } flex flex-col lg:grid lg:grid-cols-[310px_1fr_325px] overflow-hidden`}
+        >
           <div
             className={`${
-              mobilePanel === 'layers' ? 'block' : 'hidden'
-            } lg:block min-h-0 overflow-hidden`}
+              mobilePane === 'media' ? 'flex-1 min-h-0 order-2' : 'hidden'
+            } lg:block lg:order-1 lg:min-h-0 overflow-hidden`}
           >
             <CapCutLeftPanel
               lang={lang}
               layers={project.layers}
               selectedLayerId={selectedLayerId}
+              selectedLayer={selectedLayer}
+              activeRail={leftRail}
+              onChangeRail={setLeftRail}
               onSelectLayer={handleSelectLayerAndFocus}
               onPlayFromLayer={handlePlayFromLayer}
+              onUpdateLayer={updateLayerById}
               onAddUploadMedia={(files) => void handleUploadMediaFiles(files)}
               onAddPhoneAudio={(files) => void importPhoneAudioFiles(files)}
               onAddBackdropImage={handleAddImageLayer}
@@ -1027,8 +1131,10 @@ export default function App() {
 
           <div
             className={`${
-              mobilePanel === 'canvas' ? 'block' : 'hidden'
-            } lg:block min-h-0 overflow-hidden`}
+              mobilePane === 'timeline'
+                ? 'flex-1 min-h-0'
+                : 'h-[39vh] min-h-[210px] shrink-0 order-1'
+            } lg:h-auto lg:flex-none lg:block lg:order-2 lg:min-h-0 overflow-hidden`}
           >
             <CanvasStage
               lang={lang}
@@ -1044,6 +1150,11 @@ export default function App() {
               onJumpStart={() => handleSeek(0)}
               onSelectLayer={setSelectedLayerId}
               onUpdateTransformAtPlayhead={handleUpdateTransformProps}
+              onUpdateLayerText={(id, text) =>
+                updateLayerById(id, (l) =>
+                  l.type === 'text' ? { ...l, text } : l
+                )
+              }
               onSnapshotPng={() => exportCurrentFramePng(project, playheadMs)}
               onOpenTemplates={() => setActiveModal('templates')}
             />
@@ -1051,8 +1162,8 @@ export default function App() {
 
           <div
             className={`${
-              mobilePanel === 'inspector' ? 'block' : 'hidden'
-            } lg:block min-h-0 overflow-hidden`}
+              mobilePane === 'edit' ? 'flex-1 min-h-0 order-2' : 'hidden'
+            } lg:block lg:order-3 lg:min-h-0 overflow-hidden`}
           >
             <RightInspector
               lang={lang}
@@ -1061,8 +1172,11 @@ export default function App() {
               playheadMs={playheadMs}
               autoKeyframe={autoKeyframe}
               compareOriginal={compareOriginal}
+              activeTab={inspectorTab}
+              onTabChange={setInspectorTab}
               onToggleAutoKeyframe={() => setAutoKeyframe((a) => !a)}
               onToggleCompareOriginal={() => setCompareOriginal((c) => !c)}
+              onSelectLayer={setSelectedLayerId}
               onUpdateProjectBackground={(bg) =>
                 commitProject((p) => ({ ...p, background: bg }))
               }
@@ -1072,8 +1186,8 @@ export default function App() {
               onApplyKeyframePreset={handleApplyKeyframePreset}
               onClearLayerKeyframes={handleClearLayerKeyframes}
               onJumpKeyframe={handleJumpKeyframe}
-              onUpdateTransformProp={(id, prop, value) =>
-                handleUpdateTransformProps(id, { [prop]: value })
+              onUpdateTransformProp={(id, prop, value, recordHistory = true) =>
+                handleUpdateTransformProps(id, { [prop]: value }, recordHistory)
               }
               onUpdateSegmentCurve={handleUpdateSegmentCurve}
             />
@@ -1082,6 +1196,11 @@ export default function App() {
 
         {/* CapCut Magnetic Multi-Track Timeline */}
         <TimelinePanel
+          className={
+            mobilePane === 'timeline'
+              ? 'flex-1 min-h-0 flex lg:flex-none lg:h-[280px]'
+              : 'hidden lg:flex lg:h-[280px]'
+          }
           lang={lang}
           project={project}
           playheadMs={playheadMs}
@@ -1105,6 +1224,7 @@ export default function App() {
           onToggleLock={(id) =>
             updateLayerById(id, (l) => ({ ...l, locked: !l.locked }))
           }
+          onMoveLayer={handleMoveLayerOrder}
           onDuplicateSelectedLayer={() =>
             selectedLayerId && handleDuplicateLayer(selectedLayerId)
           }
@@ -1112,7 +1232,16 @@ export default function App() {
             selectedLayerId && handleDeleteLayer(selectedLayerId)
           }
           onUpdateLayerTiming={(id, startTimeMs, durationMs) =>
-            updateLayerById(id, (l) => ({ ...l, startTimeMs, durationMs }))
+            commitProject(
+              (p) => ({
+                ...p,
+                durationMs: Math.max(p.durationMs, startTimeMs + durationMs),
+                layers: p.layers.map((l) =>
+                  l.id === id ? { ...l, startTimeMs, durationMs } : l
+                ),
+              }),
+              false
+            )
           }
           onSplitSelectedLayer={handleSplitSelectedLayer}
           onJumpKeyframe={handleJumpKeyframe}
@@ -1120,12 +1249,15 @@ export default function App() {
           onMoveKeyframeTime={handleMoveKeyframeTime}
           onAddPhoneAudio={(files) => void importPhoneAudioFiles(files)}
           onUpdateAudioStart={(id, startTimeMs) =>
-            commitProject((p) => ({
-              ...p,
-              audioTracks: p.audioTracks.map((a) =>
-                a.id === id ? { ...a, startTimeMs } : a
-              ),
-            }))
+            commitProject(
+              (p) => ({
+                ...p,
+                audioTracks: p.audioTracks.map((a) =>
+                  a.id === id ? { ...a, startTimeMs } : a
+                ),
+              }),
+              false
+            )
           }
           onUpdateAudioOffset={(id, mediaOffsetMs) =>
             commitProject((p) => ({
@@ -1151,53 +1283,79 @@ export default function App() {
           }
         />
 
-        {/* Mobile Bottom Tab Switcher */}
+        {/* CapCut Mobile Bottom Bar (Live Video stays visible in all modes!) */}
         <div className="lg:hidden h-12 bg-[#141417] border-t border-white/[0.08] grid grid-cols-5 items-center shrink-0">
           <button
             type="button"
-            onClick={() => setMobilePanel('canvas')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              mobilePanel === 'canvas' ? 'text-[#00E5D1]' : 'text-zinc-400'
+            onClick={() => setMobilePane('timeline')}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+              mobilePane === 'timeline' ? 'text-[#00E5D1]' : 'text-zinc-400'
             }`}
           >
             <Film className="w-4 h-4" />
-            <span>{t.navEditor}</span>
+            <span>{t.mobTimeline}</span>
           </button>
           <button
             type="button"
-            onClick={() => setMobilePanel('layers')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              mobilePanel === 'layers' ? 'text-[#00E5D1]' : 'text-zinc-400'
+            onClick={() => {
+              setLeftRail('media');
+              setMobilePane('media');
+            }}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+              mobilePane === 'media' && leftRail !== 'layers'
+                ? 'text-[#00E5D1]'
+                : 'text-zinc-400'
             }`}
           >
-            <Layers className="w-4 h-4" />
+            <FolderOpen className="w-4 h-4" />
             <span>{t.railMedia}</span>
           </button>
           <button
             type="button"
-            onClick={() => setMobilePanel('inspector')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              mobilePanel === 'inspector' ? 'text-[#00E5D1]' : 'text-zinc-400'
+            onClick={() => {
+              setInspectorTab('basic');
+              setMobilePane('edit');
+            }}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+              mobilePane === 'edit' && inspectorTab !== 'color'
+                ? 'text-[#00E5D1]'
+                : 'text-zinc-400'
             }`}
           >
             <Sliders className="w-4 h-4" />
+            <span>{t.mobEdit}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetId = findPreferredColorLayerId();
+              if (targetId) setSelectedLayerId(targetId);
+              setInspectorTab('color');
+              setMobilePane('edit');
+            }}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+              mobilePane === 'edit' && inspectorTab === 'color'
+                ? 'text-[#00E5D1]'
+                : 'text-zinc-400'
+            }`}
+          >
+            <SunMedium className="w-4 h-4" />
             <span>{t.tabColor}</span>
           </button>
           <button
             type="button"
-            onClick={() => setActiveModal('templates')}
-            className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-400"
+            onClick={() => {
+              setLeftRail('layers');
+              setMobilePane('media');
+            }}
+            className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+              mobilePane === 'media' && leftRail === 'layers'
+                ? 'text-[#00E5D1]'
+                : 'text-zinc-400'
+            }`}
           >
-            <LayoutTemplate className="w-4 h-4" />
-            <span>{t.navTemplates}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveModal('projects')}
-            className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-400"
-          >
-            <FolderOpen className="w-4 h-4" />
-            <span>{t.navProjects}</span>
+            <Layers className="w-4 h-4" />
+            <span>{t.railLayers}</span>
           </button>
         </div>
       </div>

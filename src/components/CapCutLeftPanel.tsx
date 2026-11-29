@@ -56,8 +56,12 @@ interface CapCutLeftPanelProps {
   lang: Language;
   layers: Layer[];
   selectedLayerId: string | null;
+  selectedLayer: Layer | null;
+  activeRail?: CapCutRailTab;
+  onChangeRail?: (rail: CapCutRailTab) => void;
   onSelectLayer: (id: string) => void;
   onPlayFromLayer: (layer: Layer) => void;
+  onUpdateLayer: (layerId: string, updater: (layer: Layer) => Layer) => void;
   onAddUploadMedia: (files: FileList) => void;
   onAddPhoneAudio: (files: FileList) => void;
   onAddBackdropImage: (src: string, name: string) => void;
@@ -127,8 +131,12 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
   lang,
   layers,
   selectedLayerId,
+  selectedLayer,
+  activeRail,
+  onChangeRail,
   onSelectLayer,
   onPlayFromLayer,
+  onUpdateLayer,
   onAddUploadMedia,
   onAddPhoneAudio,
   onAddBackdropImage,
@@ -147,7 +155,12 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
   onReorderLayer,
 }) => {
   const t = TRANSLATIONS[lang];
-  const [rail, setRail] = useState<CapCutRailTab>('media');
+  const [internalRail, setInternalRail] = useState<CapCutRailTab>('media');
+  const rail = activeRail ?? internalRail;
+  const setRail = (next: CapCutRailTab) => {
+    setInternalRail(next);
+    onChangeRail?.(next);
+  };
   const [audioSub, setAudioSub] = useState<'music' | 'sfx'>('music');
   const [layerFilter, setLayerFilter] = useState<'all' | 'media' | 'text' | 'fx'>('all');
   const [dragLayerId, setDragLayerId] = useState<string | null>(null);
@@ -240,23 +253,26 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3 space-y-3 min-h-0">
-          {/* MEDIA */}
+          {/* MEDIA (Direct Phone Gallery for Photos & Videos) */}
           {rail === 'media' && (
             <>
               <button
                 type="button"
                 onClick={() => uploadRef.current?.click()}
-                className="w-full py-4 px-3 rounded-xl border border-dashed border-[#00C2CB]/40 bg-[#00C2CB]/[0.06] hover:bg-[#00C2CB]/[0.12] flex flex-col items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="w-full py-3.5 px-3 rounded-xl border border-dashed border-[#00C2CB]/55 bg-[#00C2CB]/[0.08] hover:bg-[#00C2CB]/[0.15] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer"
               >
                 <Upload className="w-4 h-4 text-[#00E5D1]" />
-                <span className="text-[11px] font-medium text-zinc-200 text-center">
-                  {t.uploadFiles}
+                <span className="text-[11px] font-semibold text-zinc-100 text-center">
+                  {t.galleryPhotoVideo}
+                </span>
+                <span className="text-[10px] text-zinc-400 text-center">
+                  {t.galleryHint}
                 </span>
               </button>
               <input
                 ref={uploadRef}
                 type="file"
-                accept="image/*,video/*,audio/*,.mp3,.m4a,.wav,.aac,.ogg"
+                accept="image/*,video/*"
                 multiple
                 onChange={(e) => {
                   if (e.target.files?.length) onAddUploadMedia(e.target.files);
@@ -416,36 +432,90 @@ export const CapCutLeftPanel: React.FC<CapCutLeftPanelProps> = ({
             </>
           )}
 
-          {/* TEXT TEMPLATES */}
+          {/* TEXT TEMPLATES + LIVE SELECTED TEXT EDITOR */}
           {rail === 'text' && (
-            <div className="space-y-2">
-              {(
-                [
-                  { id: 'clean', title: 'Clean Lyric', preview: 'আলো ছায়া', style: 'text-white font-semibold' },
-                  { id: 'neon', title: 'Neon Cyan', preview: 'রাতের শহর', style: 'text-[#00E5D1] font-bold drop-shadow-[0_0_8px_rgba(0,229,209,0.7)]' },
-                  { id: 'cinema', title: 'Cinema Sub', preview: 'সিনেমা লাইন', style: 'text-amber-200 bg-black/70 px-2 py-0.5 rounded' },
-                  { id: 'gold', title: 'Gold Serif', preview: 'Golden Hour', style: 'text-amber-200 font-serif italic font-semibold' },
-                  { id: 'impact', title: 'Bold Impact', preview: 'VELOCITY', style: 'text-white font-bold tracking-wider uppercase' },
-                  { id: 'glass', title: 'Glass Card', preview: 'মনের কথা', style: 'text-zinc-100 bg-slate-800/80 px-2.5 py-1 rounded-md' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onAddTextWithStyle(item.id)}
-                  className="w-full p-3 rounded-lg bg-[#1C1C21] hover:bg-[#232329] border border-white/[0.06] hover:border-[#00C2CB]/50 flex items-center justify-between gap-2 transition-colors cursor-pointer"
-                >
-                  <div className="text-left min-w-0">
-                    <div className={`text-sm truncate ${item.style}`}>
-                      {item.preview}
-                    </div>
-                    <div className="text-[10px] text-zinc-400 mt-1">
-                      {item.title}
-                    </div>
+            <div className="space-y-3">
+              {selectedLayer && selectedLayer.type === 'text' && (
+                <div className="p-2.5 rounded-xl bg-[#101012] border border-[#00C2CB]/40 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#00E5D1]">
+                      {t.editSelectedText}
+                    </span>
+                    <input
+                      type="color"
+                      value={selectedLayer.color}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, (l) =>
+                          l.type === 'text' ? { ...l, color: e.target.value } : l
+                        )
+                      }
+                      className="w-6 h-5 rounded bg-transparent border border-white/[0.15] cursor-pointer"
+                    />
                   </div>
-                  <Plus className="w-3.5 h-3.5 text-[#00E5D1] shrink-0" />
-                </button>
-              ))}
+                  <textarea
+                    rows={3}
+                    value={selectedLayer.text}
+                    onChange={(e) =>
+                      onUpdateLayer(selectedLayer.id, (l) =>
+                        l.type === 'text' ? { ...l, text: e.target.value } : l
+                      )
+                    }
+                    className="w-full bg-[#18181D] border border-white/[0.1] rounded-lg px-2.5 py-2 text-xs text-zinc-100 focus:outline-none focus:border-[#00C2CB]"
+                  />
+                  <div>
+                    <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
+                      <span>{t.fontSize}</span>
+                      <span className="font-mono-tabular">
+                        {selectedLayer.fontSize}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={20}
+                      max={140}
+                      value={selectedLayer.fontSize}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, (l) =>
+                          l.type === 'text'
+                            ? { ...l, fontSize: Number(e.target.value) }
+                            : l
+                        )
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                {(
+                  [
+                    { id: 'clean', title: 'Clean Lyric', preview: 'আলো ছায়া', style: 'text-white font-semibold' },
+                    { id: 'neon', title: 'Neon Cyan', preview: 'রাতের শহর', style: 'text-[#00E5D1] font-bold drop-shadow-[0_0_8px_rgba(0,229,209,0.7)]' },
+                    { id: 'cinema', title: 'Cinema Sub', preview: 'সিনেমা লাইন', style: 'text-amber-200 bg-black/70 px-2 py-0.5 rounded' },
+                    { id: 'gold', title: 'Gold Serif', preview: 'Golden Hour', style: 'text-amber-200 font-serif italic font-semibold' },
+                    { id: 'impact', title: 'Bold Impact', preview: 'VELOCITY', style: 'text-white font-bold tracking-wider uppercase' },
+                    { id: 'glass', title: 'Glass Card', preview: 'মনের কথা', style: 'text-zinc-100 bg-slate-800/80 px-2.5 py-1 rounded-md' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onAddTextWithStyle(item.id)}
+                    className="w-full p-3 rounded-lg bg-[#1C1C21] hover:bg-[#232329] border border-white/[0.06] hover:border-[#00C2CB]/50 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                  >
+                    <div className="text-left min-w-0">
+                      <div className={`text-sm truncate ${item.style}`}>
+                        {item.preview}
+                      </div>
+                      <div className="text-[10px] text-zinc-400 mt-1">
+                        {item.title}
+                      </div>
+                    </div>
+                    <Plus className="w-3.5 h-3.5 text-[#00E5D1] shrink-0" />
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
