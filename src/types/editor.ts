@@ -96,6 +96,28 @@ export type ClipAnimationOut =
   | 'slideDown'
   | 'spinOut';
 
+export type TransitionType =
+  | 'none'
+  | 'crossFade'
+  | 'slideLeft'
+  | 'slideRight'
+  | 'slideUp'
+  | 'slideDown'
+  | 'wipeRight'
+  | 'wipeLeft'
+  | 'wipeUp'
+  | 'wipeDown'
+  | 'zoomIn'
+  | 'flashCut';
+
+export interface ClipTransition {
+  id: string;
+  fromLayerId: string;
+  toLayerId: string;
+  type: TransitionType;
+  durationMs: number;
+}
+
 export type ColorFilterPreset =
   | 'none'
   | 'tealOrange'
@@ -373,6 +395,7 @@ export interface Project {
   durationMs: number;
   background: ProjectBackground;
   layers: Layer[];
+  transitions?: ClipTransition[];
   audioTracks: AudioTrack[];
   updatedAt: number;
 }

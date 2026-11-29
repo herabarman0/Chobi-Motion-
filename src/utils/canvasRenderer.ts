@@ -8,12 +8,16 @@ import {
   Project,
   ShapeLayer,
   TextLayer,
+  VideoLayer,
 } from '../types/editor';
 import { evaluateLayerTransform } from './easing';
+import { getTransitionWindow, TransitionWindow } from './transitions';
 
 const imageCache = new Map<string, HTMLImageElement>();
 const videoCache = new Map<string, HTMLVideoElement>();
 let gradingCanvas: HTMLCanvasElement | null = null;
+let trCanvasA: HTMLCanvasElement | null = null;
+let trCanvasB: HTMLCanvasElement | null = null;
 
 function getGradingCanvas(w: number, h: number): HTMLCanvasElement {
   if (!gradingCanvas) {
@@ -22,6 +26,20 @@ function getGradingCanvas(w: number, h: number): HTMLCanvasElement {
   if (gradingCanvas.width !== w) gradingCanvas.width = w;
   if (gradingCanvas.height !== h) gradingCanvas.height = h;
   return gradingCanvas;
+}
+
+function getTransitionCanvases(w: number, h: number): [HTMLCanvasElement, HTMLCanvasElement] {
+  if (!trCanvasA) trCanvasA = document.createElement('canvas');
+  if (!trCanvasB) trCanvasB = document.createElement('canvas');
+  if (trCanvasA.width !== w) trCanvasA.width = w;
+  if (trCanvasA.height !== h) trCanvasA.height = h;
+  if (trCanvasB.width !== w) trCanvasB.width = w;
+  if (trCanvasB.height !== h) trCanvasB.height = h;
+  return [trCanvasA, trCanvasB];
+}
+
+function getVideoCacheKey(src: string, layerId?: string): string {
+  return layerId ? `${layerId}::${src}` : src;
 }
 
 const videoCallbacks = new Map<string, () => void>();
@@ -47,12 +65,14 @@ export function getOrLoadImage(
 
 export function getOrLoadVideo(
   src: string,
-  onLoaded?: () => void
+  onLoaded?: () => void,
+  layerId?: string
 ): HTMLVideoElement | null {
+  const key = getVideoCacheKey(src, layerId);
   if (onLoaded) {
-    videoCallbacks.set(src, onLoaded);
+    videoCallbacks.set(key, onLoaded);
   }
-  let vid = videoCache.get(src);
+  let vid = videoCache.get(key);
   if (!vid) {
     vid = document.createElement('video');
     if (!src.startsWith('blob:') && !src.startsWith('data:')) {
@@ -65,22 +85,37 @@ export function getOrLoadVideo(
       if (vid && vid.currentTime === 0) {
         vid.currentTime = 0.001;
       }
-      videoCallbacks.get(src)?.();
+      videoCallbacks.get(key)?.();
     };
     vid.onloadeddata = () => {
-      videoCallbacks.get(src)?.();
+      videoCallbacks.get(key)?.();
     };
     vid.oncanplay = () => {
-      videoCallbacks.get(src)?.();
+      videoCallbacks.get(key)?.();
     };
     vid.onseeked = () => {
-      videoCallbacks.get(src)?.();
+      videoCallbacks.get(key)?.();
     };
     vid.src = src;
     vid.load();
-    videoCache.set(src, vid);
+    videoCache.set(key, vid);
   }
   return vid.readyState >= 2 ? vid : null;
+}
+
+function getActiveTransitionWindows(project: Project): TransitionWindow[] {
+  const list = project.transitions || [];
+  const out: TransitionWindow[] = [];
+  for (const tr of list) {
+    const fromL = project.layers.find((l) => l.id === tr.fromLayerId);
+    const toL = project.layers.find((l) => l.id === tr.toLayerId);
+    if (!fromL || !toL || fromL.type !== 'video' || toL.type !== 'video') {
+      continue;
+    }
+    const win = getTransitionWindow(fromL as VideoLayer, toL as VideoLayer, tr);
+    if (win) out.push(win);
+  }
+  return out;
 }
 
 export function syncVideoElements(
@@ -88,24 +123,39 @@ export function syncVideoElements(
   timeMs: number,
   isPlaying: boolean
 ) {
+  const windows = getActiveTransitionWindows(project);
+
   for (const layer of project.layers) {
     if (layer.type !== 'video' || !layer.visible) continue;
-    const vid = videoCache.get(layer.src);
+    const key = getVideoCacheKey(layer.src, layer.id);
+    const vid = videoCache.get(key);
     if (!vid || vid.readyState < 2) continue;
-    const active =
+
+    const activeDirectly =
       timeMs >= layer.startTimeMs &&
       timeMs <= layer.startTimeMs + layer.durationMs;
+    const inTransition = windows.some(
+      (w) =>
+        (w.fromLayer.id === layer.id || w.toLayer.id === layer.id) &&
+        timeMs >= w.tStart - 220 &&
+        timeMs <= w.tEnd + 220
+    );
 
-    if (!active) {
+    if (!activeDirectly && !inTransition) {
       if (!vid.paused) vid.pause();
       continue;
     }
 
     const dur = Math.max(0.1, vid.duration || 10);
+    const clampedTimeMs = Math.max(
+      layer.startTimeMs,
+      Math.min(layer.startTimeMs + layer.durationMs, timeMs)
+    );
     const targetSec =
-      Math.max(0, (timeMs - layer.startTimeMs + layer.mediaOffsetMs) / 1000) % dur;
+      Math.max(0, (clampedTimeMs - layer.startTimeMs + layer.mediaOffsetMs) / 1000) %
+      dur;
 
-    if (isPlaying) {
+    if (isPlaying && activeDirectly) {
       vid.muted = layer.muted;
       vid.volume = Math.max(0, Math.min(1, layer.volume / 100));
       if (!vid.seeking && Math.abs(vid.currentTime - targetSec) > 0.35) {
@@ -113,7 +163,6 @@ export function syncVideoElements(
       }
       if (vid.paused) {
         void vid.play().catch(() => {
-          // If browser blocks unmuted autoplay, keep video playing muted rather than freezing
           vid.muted = true;
           void vid.play().catch(() => {});
         });
@@ -955,53 +1004,18 @@ export function getLayerDrawBox(layer: Layer, canvasW: number, canvasH: number) 
   return { w: canvasW, h: canvasH };
 }
 
-export function renderProjectFrame(
+function renderSingleLayerToContext(
   ctx: CanvasRenderingContext2D,
-  project: Project,
+  layer: Layer,
   timeMs: number,
-  options: RenderOptions = {}
+  W: number,
+  H: number,
+  options: RenderOptions
 ) {
-  const spec = ASPECT_RATIOS[project.aspectRatio];
-  const W = spec.width;
-  const H = spec.height;
-
-  // 1. Background
-  ctx.save();
-  ctx.clearRect(0, 0, W, H);
-  if (project.background.mode === 'solid') {
-    ctx.fillStyle = project.background.color1;
-    ctx.fillRect(0, 0, W, H);
-  } else {
-    const rad = (project.background.angleDeg * Math.PI) / 180;
-    const dx = Math.cos(rad) * W * 0.6;
-    const dy = Math.sin(rad) * H * 0.6;
-    const grad = ctx.createLinearGradient(
-      W / 2 - dx,
-      H / 2 - dy,
-      W / 2 + dx,
-      H / 2 + dy
-    );
-    grad.addColorStop(0, project.background.color1);
-    grad.addColorStop(1, project.background.color2);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
-  }
-  ctx.restore();
-
-  // 2. Layers
-  for (const layer of project.layers) {
-    if (!layer.visible) continue;
-    if (
-      timeMs < layer.startTimeMs ||
-      timeMs > layer.startTimeMs + layer.durationMs
-    ) {
-      continue;
-    }
-
-    const localTimeMs = timeMs - layer.startTimeMs;
-    const localSec = localTimeMs / 1000;
-    const t = evaluateLayerTransform(layer, timeMs);
-    const clipAnim = evaluateClipInOut(layer, localTimeMs, W, H);
+  const localTimeMs = Math.max(0, Math.min(layer.durationMs, timeMs - layer.startTimeMs));
+  const localSec = localTimeMs / 1000;
+  const t = evaluateLayerTransform(layer, timeMs);
+  const clipAnim = evaluateClipInOut(layer, localTimeMs, W, H);
 
     const bypassColor = options.bypassColorForLayerId === layer.id;
     const adj = bypassColor ? undefined : layer.colorAdjust;
@@ -1109,7 +1123,7 @@ export function renderProjectFrame(
       );
       drawOverlayLayer(ctx, layer, W, H, localTimeMs);
       ctx.restore();
-      continue;
+      return;
     }
 
     const cx = W / 2 + t.x + effDx + clipAnim.dx;
@@ -1228,7 +1242,7 @@ export function renderProjectFrame(
           );
         }
       } else if (layer.type === 'video') {
-        const vid = getOrLoadVideo(layer.src, options.onAssetLoad);
+        const vid = getOrLoadVideo(layer.src, options.onAssetLoad, layer.id);
         if (vid) {
           const hw = layer.width / 2;
           const hh = layer.height / 2;
@@ -1513,6 +1527,187 @@ export function renderProjectFrame(
       ctx.fillRect(0, H - barH, W, barH);
       ctx.restore();
     }
+}
+
+function drawActiveTransitionPair(
+  ctx: CanvasRenderingContext2D,
+  win: TransitionWindow,
+  timeMs: number,
+  W: number,
+  H: number,
+  options: RenderOptions
+) {
+  const rawP = Math.max(
+    0,
+    Math.min(1, (timeMs - win.tStart) / Math.max(1, win.tEnd - win.tStart))
+  );
+  const p =
+    rawP < 0.5 ? 4 * rawP * rawP * rawP : 1 - Math.pow(-2 * rawP + 2, 3) / 2;
+
+  const [bufA, bufB] = getTransitionCanvases(W, H);
+  const ctxA = bufA.getContext('2d');
+  const ctxB = bufB.getContext('2d');
+  if (!ctxA || !ctxB) return;
+
+  ctxA.clearRect(0, 0, W, H);
+  ctxB.clearRect(0, 0, W, H);
+
+  const timeA = Math.min(
+    win.fromLayer.startTimeMs + win.fromLayer.durationMs,
+    Math.max(win.fromLayer.startTimeMs, timeMs)
+  );
+  const timeB = Math.max(
+    win.toLayer.startTimeMs,
+    Math.min(win.toLayer.startTimeMs + win.toLayer.durationMs, timeMs)
+  );
+
+  renderSingleLayerToContext(ctxA, win.fromLayer, timeA, W, H, options);
+  renderSingleLayerToContext(ctxB, win.toLayer, timeB, W, H, options);
+
+  const type = win.transition.type;
+  ctx.save();
+
+  if (type === 'crossFade') {
+    ctx.globalAlpha = 1 - p;
+    ctx.drawImage(bufA, 0, 0);
+    ctx.globalAlpha = p;
+    ctx.drawImage(bufB, 0, 0);
+  } else if (type === 'slideLeft') {
+    ctx.drawImage(bufA, -W * p, 0);
+    ctx.drawImage(bufB, W * (1 - p), 0);
+  } else if (type === 'slideRight') {
+    ctx.drawImage(bufA, W * p, 0);
+    ctx.drawImage(bufB, -W * (1 - p), 0);
+  } else if (type === 'slideUp') {
+    ctx.drawImage(bufA, 0, -H * p);
+    ctx.drawImage(bufB, 0, H * (1 - p));
+  } else if (type === 'slideDown') {
+    ctx.drawImage(bufA, 0, H * p);
+    ctx.drawImage(bufB, 0, -H * (1 - p));
+  } else if (type === 'wipeRight') {
+    ctx.drawImage(bufA, 0, 0);
+    ctx.beginPath();
+    ctx.rect(0, 0, W * p, H);
+    ctx.clip();
+    ctx.drawImage(bufB, 0, 0);
+  } else if (type === 'wipeLeft') {
+    ctx.drawImage(bufA, 0, 0);
+    ctx.beginPath();
+    ctx.rect(W * (1 - p), 0, W * p, H);
+    ctx.clip();
+    ctx.drawImage(bufB, 0, 0);
+  } else if (type === 'wipeUp') {
+    ctx.drawImage(bufA, 0, 0);
+    ctx.beginPath();
+    ctx.rect(0, H * (1 - p), W, H * p);
+    ctx.clip();
+    ctx.drawImage(bufB, 0, 0);
+  } else if (type === 'wipeDown') {
+    ctx.drawImage(bufA, 0, 0);
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H * p);
+    ctx.clip();
+    ctx.drawImage(bufB, 0, 0);
+  } else if (type === 'zoomIn') {
+    ctx.save();
+    ctx.globalAlpha = 1 - p;
+    ctx.translate(W / 2, H / 2);
+    const sA = 1 + 0.34 * p;
+    ctx.scale(sA, sA);
+    ctx.drawImage(bufA, -W / 2, -H / 2);
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = p;
+    ctx.translate(W / 2, H / 2);
+    const sB = 0.82 + 0.18 * p;
+    ctx.scale(sB, sB);
+    ctx.drawImage(bufB, -W / 2, -H / 2);
+    ctx.restore();
+  } else if (type === 'flashCut') {
+    if (rawP < 0.5) {
+      ctx.drawImage(bufA, 0, 0);
+      ctx.fillStyle = `rgba(255,255,255,${((rawP / 0.5) * 0.92).toFixed(3)})`;
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      ctx.drawImage(bufB, 0, 0);
+      ctx.fillStyle = `rgba(255,255,255,${(((1 - rawP) / 0.5) * 0.92).toFixed(3)})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  } else {
+    ctx.drawImage(rawP < 0.5 ? bufA : bufB, 0, 0);
+  }
+
+  ctx.restore();
+}
+
+export function renderProjectFrame(
+  ctx: CanvasRenderingContext2D,
+  project: Project,
+  timeMs: number,
+  options: RenderOptions = {}
+) {
+  const spec = ASPECT_RATIOS[project.aspectRatio];
+  const W = spec.width;
+  const H = spec.height;
+
+  // 1. Background
+  ctx.save();
+  ctx.clearRect(0, 0, W, H);
+  if (project.background.mode === 'solid') {
+    ctx.fillStyle = project.background.color1;
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    const rad = (project.background.angleDeg * Math.PI) / 180;
+    const dx = Math.cos(rad) * W * 0.6;
+    const dy = Math.sin(rad) * H * 0.6;
+    const grad = ctx.createLinearGradient(
+      W / 2 - dx,
+      H / 2 - dy,
+      W / 2 + dx,
+      H / 2 + dy
+    );
+    grad.addColorStop(0, project.background.color1);
+    grad.addColorStop(1, project.background.color2);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+
+  // 2. Active Transitions between consecutive video layers
+  const activeWins = getActiveTransitionWindows(project).filter(
+    (w) => timeMs >= w.tStart && timeMs <= w.tEnd
+  );
+  const renderedTransitions = new Set<string>();
+  const skipInNormalPass = new Set<string>();
+  for (const w of activeWins) {
+    skipInNormalPass.add(w.fromLayer.id);
+    skipInNormalPass.add(w.toLayer.id);
+  }
+
+  // 3. Layers
+  for (const layer of project.layers) {
+    if (!layer.visible) continue;
+
+    if (skipInNormalPass.has(layer.id)) {
+      const win = activeWins.find(
+        (w) => w.fromLayer.id === layer.id || w.toLayer.id === layer.id
+      );
+      if (win && !renderedTransitions.has(win.transition.id)) {
+        renderedTransitions.add(win.transition.id);
+        drawActiveTransitionPair(ctx, win, timeMs, W, H, options);
+      }
+      continue;
+    }
+
+    if (
+      timeMs < layer.startTimeMs ||
+      timeMs > layer.startTimeMs + layer.durationMs
+    ) {
+      continue;
+    }
+
+    renderSingleLayerToContext(ctx, layer, timeMs, W, H, options);
   }
 
   // 3. Snap guides & selection gizmo (preview only)

@@ -4,7 +4,13 @@ import { Language } from '../types/editor';
 import { TRANSLATIONS } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
 
-export type ActiveModal = 'none' | 'templates' | 'media' | 'projects' | 'export';
+export type ActiveModal =
+  | 'none'
+  | 'templates'
+  | 'media'
+  | 'projects'
+  | 'export'
+  | 'transitions';
 
 interface HeaderBarProps {
   lang: Language;

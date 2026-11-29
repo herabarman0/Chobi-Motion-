@@ -24,6 +24,7 @@ import {
   Plus,
   ArrowUp,
   ArrowDown,
+  ArrowLeftRight,
 } from 'lucide-react';
 import {
   AnimatableProperty,
@@ -33,6 +34,10 @@ import {
   Project,
 } from '../types/editor';
 import { formatDurationShort, TRANSLATIONS } from '../utils/i18n';
+import {
+  findConsecutiveVideoPairs,
+  getTransitionWindow,
+} from '../utils/transitions';
 
 interface TimelinePanelProps {
   className?: string;
@@ -77,6 +82,7 @@ interface TimelinePanelProps {
   onUpdateAudioOffset: (id: string, mediaOffsetMs: number) => void;
   onUpdateAudioVolume: (id: string, volume: number) => void;
   onDeleteAudioTrack: (id: string) => void;
+  onOpenTransitionManager: (pairId?: string) => void;
 }
 
 type TrackDrag =
@@ -178,8 +184,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onUpdateAudioOffset,
   onUpdateAudioVolume,
   onDeleteAudioTrack,
+  onOpenTransitionManager,
 }) => {
   const t = TRANSLATIONS[lang];
+  const videoPairs = findConsecutiveVideoPairs(project.layers);
+  const projectTransitions = project.transitions || [];
+  const activeTransitionCount = projectTransitions.filter(
+    (tr) => tr.type !== 'none'
+  ).length;
   const [pxPerSec, setPxPerSec] = useState(() =>
     project.durationMs > 45000 ? 28 : 85
   );
@@ -383,6 +395,25 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             className="h-7 w-7 rounded flex items-center justify-center text-zinc-300 hover:text-rose-400 hover:bg-rose-500/15 disabled:opacity-30 cursor-pointer disabled:pointer-events-none"
           >
             <Trash2 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenTransitionManager(videoPairs[0]?.id)}
+            title={t.transitionsTitle}
+            className={`h-7 px-2 rounded text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+              activeTransitionCount > 0
+                ? 'bg-[#00C2CB]/20 text-[#00E5D1] border border-[#00C2CB]/45'
+                : 'text-zinc-300 hover:bg-white/[0.08]'
+            }`}
+          >
+            <ArrowLeftRight className="w-3 h-3" />
+            <span className="hidden sm:inline">{t.transitionsBtn}</span>
+            {activeTransitionCount > 0 && (
+              <span className="px-1 rounded-full bg-[#00C2CB] text-[#091214] text-[9px] font-bold leading-tight">
+                {activeTransitionCount}
+              </span>
+            )}
           </button>
 
           <div className="h-4 w-px bg-white/[0.08] mx-1" />
@@ -798,6 +829,61 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           className="absolute right-0 top-0 bottom-0 w-3 sm:w-2.5 cursor-e-resize hover:bg-white/40 active:bg-[#00E5D1]/70 rounded-r touch-none"
                         />
                       </div>
+
+                      {/* CapCut-style Transition Junction Badge for consecutive video layers */}
+                      {layer.type === 'video' &&
+                        videoPairs
+                          .filter((pair) => pair.fromLayer.id === layer.id)
+                          .map((pair) => {
+                            const tr = projectTransitions.find(
+                              (item) =>
+                                item.fromLayerId === pair.fromLayer.id &&
+                                item.toLayerId === pair.toLayer.id
+                            );
+                            const isActive = !!tr && tr.type !== 'none';
+                            const win =
+                              tr && isActive
+                                ? getTransitionWindow(
+                                    pair.fromLayer,
+                                    pair.toLayer,
+                                    tr
+                                  )
+                                : null;
+                            const cutX = (pair.cutTimeMs / 1000) * pxPerSec;
+                            return (
+                              <React.Fragment key={pair.id}>
+                                {win && (
+                                  <div
+                                    style={{
+                                      left: `${(win.tStart / 1000) * pxPerSec}px`,
+                                      width: `${Math.max(
+                                        6,
+                                        ((win.tEnd - win.tStart) / 1000) * pxPerSec
+                                      )}px`,
+                                    }}
+                                    className="absolute top-1 bottom-1 rounded bg-[#00E5D1]/25 border border-[#00E5D1]/60 pointer-events-none z-10"
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenTransitionManager(pair.id);
+                                  }}
+                                  style={{ left: `${cutX}px` }}
+                                  title={t.transitionsTitle}
+                                  className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-md border flex items-center justify-center z-20 transition-transform hover:scale-115 cursor-pointer shadow ${
+                                    isActive
+                                      ? 'bg-[#00C2CB] border-white text-[#091214]'
+                                      : 'bg-[#1D1D24] border-zinc-400/70 text-zinc-200 hover:border-[#00E5D1]'
+                                  }`}
+                                >
+                                  <ArrowLeftRight className="w-3 h-3" />
+                                </button>
+                              </React.Fragment>
+                            );
+                          })}
                     </div>
 
                     {/* Expanded Interactive Keyframe Sub-Tracks */}

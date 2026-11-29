@@ -20,6 +20,7 @@ import {
 } from './components/RightInspector';
 import { TemplatesModal } from './components/TemplatesModal';
 import { TimelinePanel } from './components/TimelinePanel';
+import { TransitionManager } from './components/TransitionManager';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
 import { STATUS_TEMPLATES } from './data/templates';
 import {
@@ -44,8 +45,10 @@ import {
   ShapeKind,
   ShapeLayer,
   TextLayer,
+  TransitionType,
   VideoLayer,
 } from './types/editor';
+import { getTransitionWindow } from './utils/transitions';
 import {
   AudioPlaybackController,
   createSfxAudioTrack,
@@ -151,6 +154,7 @@ export default function App() {
     }
   });
   const [saveStatusText, setSaveStatusText] = useState<string | null>(null);
+  const [transitionPairId, setTransitionPairId] = useState<string | null>(null);
 
   const audioCtrlRef = useRef<AudioPlaybackController | null>(null);
   const playheadRef = useRef(playheadMs);
@@ -420,34 +424,52 @@ export default function App() {
         handleAddImageLayer(url, file.name.replace(/\.[^.]+$/, ''));
       } else if (isVideoFile(file)) {
         const videoDurMs = await readVideoDurationMs(url);
-        const layer: VideoLayer = {
-          id: `vid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          name: file.name.replace(/\.[^.]+$/, ''),
-          type: 'video',
-          src: url,
-          fit: 'cover',
-          width: spec.width,
-          height: spec.height,
-          muted: false,
-          volume: 90,
-          mediaOffsetMs: 0,
-          visible: true,
-          locked: false,
-          startTimeMs: 0,
-          durationMs: videoDurMs,
-          blendMode: 'source-over',
-          cornerRadius: 0,
-          transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
-          keyframes: {},
-          effects: [],
-        };
-        commitProject((p) => ({
-          ...p,
-          durationMs:
-            p.layers.length === 0 ? videoDurMs : Math.max(p.durationMs, videoDurMs),
-          layers: [...p.layers, layer],
-        }));
-        setSelectedLayerId(layer.id);
+        const layerId = `vid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const baseName = file.name.replace(/\.[^.]+$/, '');
+        commitProject((p) => {
+          const existingVideos = p.layers.filter((l) => l.type === 'video');
+          const appendStartMs =
+            existingVideos.length > 0
+              ? Math.min(
+                  1798000,
+                  existingVideos.reduce(
+                    (max, v) => Math.max(max, v.startTimeMs + v.durationMs),
+                    0
+                  )
+                )
+              : 0;
+          const layer: VideoLayer = {
+            id: layerId,
+            name: baseName,
+            type: 'video',
+            src: url,
+            fit: 'cover',
+            width: spec.width,
+            height: spec.height,
+            muted: false,
+            volume: 90,
+            mediaOffsetMs: 0,
+            visible: true,
+            locked: false,
+            startTimeMs: appendStartMs,
+            durationMs: videoDurMs,
+            blendMode: 'source-over',
+            cornerRadius: 0,
+            transform: { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 },
+            keyframes: {},
+            effects: [],
+          };
+          const nextEndMs = appendStartMs + videoDurMs;
+          return {
+            ...p,
+            durationMs:
+              p.layers.length === 0
+                ? videoDurMs
+                : Math.min(1800000, Math.max(p.durationMs, nextEndMs)),
+            layers: [...p.layers, layer],
+          };
+        });
+        setSelectedLayerId(layerId);
       } else if (isAudioFile(file)) {
         const { durationMs, waveform } = await decodePhoneAudioFile(file, url);
         const track: AudioTrack = {
@@ -1001,13 +1023,15 @@ export default function App() {
     commitProject((p) => ({
       ...p,
       layers: p.layers.filter((l) => l.id !== id),
+      transitions: (p.transitions || []).filter(
+        (tr) => tr.fromLayerId !== id && tr.toLayerId !== id
+      ),
     }));
     if (selectedLayerId === id) setSelectedLayerId(null);
   };
 
-  const handleSplitSelectedLayer = () => {
-    if (!selectedLayerId) return;
-    const layer = project.layers.find((l) => l.id === selectedLayerId);
+  const splitLayerById = (layerId: string) => {
+    const layer = project.layers.find((l) => l.id === layerId);
     if (!layer) return;
     const splitPoint = Math.round(playheadMs);
     if (
@@ -1030,6 +1054,9 @@ export default function App() {
       name: `${layer.name} (2)`,
       startTimeMs: splitPoint,
       durationMs: secondDur,
+      ...(layer.type === 'video'
+        ? { mediaOffsetMs: layer.mediaOffsetMs + firstDur }
+        : {}),
     };
 
     commitProject((p) => ({
@@ -1037,8 +1064,129 @@ export default function App() {
       layers: p.layers.flatMap((l) =>
         l.id === layer.id ? [firstHalf, secondHalf] : [l]
       ),
+      transitions: (p.transitions || []).map((tr) =>
+        tr.fromLayerId === layer.id ? { ...tr, fromLayerId: secondHalf.id } : tr
+      ),
     }));
     setSelectedLayerId(secondHalf.id);
+  };
+
+  const handleSplitSelectedLayer = () => {
+    if (!selectedLayerId) return;
+    splitLayerById(selectedLayerId);
+  };
+
+  const activeSplittableVideoLayer =
+    project.layers.find(
+      (l) =>
+        l.type === 'video' &&
+        (selectedLayerId ? l.id === selectedLayerId : true) &&
+        playheadMs > l.startTimeMs + 250 &&
+        playheadMs < l.startTimeMs + l.durationMs - 250
+    ) ||
+    project.layers.find(
+      (l) =>
+        l.type === 'video' &&
+        playheadMs > l.startTimeMs + 250 &&
+        playheadMs < l.startTimeMs + l.durationMs - 250
+    ) ||
+    null;
+
+  const handleSetTransition = (
+    fromLayerId: string,
+    toLayerId: string,
+    type: TransitionType,
+    durationMs: number
+  ) => {
+    commitProject((p) => {
+      const prev = p.transitions || [];
+      const filtered = prev.filter(
+        (tr) =>
+          !(tr.fromLayerId === fromLayerId && tr.toLayerId === toLayerId)
+      );
+      if (type === 'none') {
+        return { ...p, transitions: filtered };
+      }
+      return {
+        ...p,
+        transitions: [
+          ...filtered,
+          {
+            id: `tr-${fromLayerId}-${toLayerId}`,
+            fromLayerId,
+            toLayerId,
+            type,
+            durationMs,
+          },
+        ],
+      };
+    });
+  };
+
+  const handleApplyTransitionToAll = (
+    type: TransitionType,
+    durationMs: number
+  ) => {
+    const videos = project.layers
+      .filter((l): l is VideoLayer => l.type === 'video' && l.visible)
+      .sort((a, b) => a.startTimeMs - b.startTimeMs);
+    commitProject((p) => {
+      const nextTransitions = [];
+      for (let i = 0; i < videos.length - 1; i++) {
+        const a = videos[i];
+        const b = videos[i + 1];
+        if (b.startTimeMs - (a.startTimeMs + a.durationMs) <= 1500) {
+          nextTransitions.push({
+            id: `tr-${a.id}-${b.id}`,
+            fromLayerId: a.id,
+            toLayerId: b.id,
+            type,
+            durationMs,
+          });
+        }
+      }
+      return { ...p, transitions: nextTransitions };
+    });
+  };
+
+  const handleSnapVideoPair = (fromLayerId: string, toLayerId: string) => {
+    commitProject((p) => {
+      const fromL = p.layers.find((l) => l.id === fromLayerId);
+      if (!fromL) return p;
+      const targetStart = fromL.startTimeMs + fromL.durationMs;
+      return {
+        ...p,
+        layers: p.layers.map((l) =>
+          l.id === toLayerId ? { ...l, startTimeMs: targetStart } : l
+        ),
+      };
+    });
+  };
+
+  const handlePreviewTransition = (
+    fromLayerId: string,
+    toLayerId: string,
+    durationMs: number
+  ) => {
+    const fromL = project.layers.find((l) => l.id === fromLayerId);
+    const toL = project.layers.find((l) => l.id === toLayerId);
+    if (!fromL || !toL || fromL.type !== 'video' || toL.type !== 'video') {
+      return;
+    }
+    const existing = (project.transitions || []).find(
+      (tr) => tr.fromLayerId === fromLayerId && tr.toLayerId === toLayerId
+    );
+    const win = getTransitionWindow(fromL, toL, {
+      id: 'preview',
+      fromLayerId,
+      toLayerId,
+      type: existing?.type || 'crossFade',
+      durationMs,
+    });
+    const startAt = win
+      ? Math.max(0, Math.round(win.tStart - 450))
+      : Math.max(0, fromL.startTimeMs + fromL.durationMs - 700);
+    handlePlayFrom(startAt);
   };
 
   const handleFitDurationToClips = () => {
@@ -1282,6 +1430,10 @@ export default function App() {
               audioTracks: p.audioTracks.filter((a) => a.id !== id),
             }))
           }
+          onOpenTransitionManager={(pairId) => {
+            setTransitionPairId(pairId || null);
+            setActiveModal('transitions');
+          }}
         />
 
         {/* CapCut Mobile Bottom Bar (Live Video stays visible in all modes!) */}
@@ -1405,6 +1557,25 @@ export default function App() {
           lang={lang}
           project={project}
           onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {activeModal === 'transitions' && (
+        <TransitionManager
+          lang={lang}
+          project={project}
+          initialPairId={transitionPairId}
+          canSplitVideoAtPlayhead={!!activeSplittableVideoLayer}
+          onClose={() => setActiveModal('none')}
+          onSetTransition={handleSetTransition}
+          onApplyToAll={handleApplyTransitionToAll}
+          onSnapPairTogether={handleSnapVideoPair}
+          onPreviewTransition={handlePreviewTransition}
+          onSplitVideoAtPlayhead={() => {
+            if (activeSplittableVideoLayer) {
+              splitLayerById(activeSplittableVideoLayer.id);
+            }
+          }}
         />
       )}
 
