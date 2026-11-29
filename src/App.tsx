@@ -11,6 +11,7 @@ import { CapCutLeftPanel, CapCutRailTab } from './components/CapCutLeftPanel';
 import { ExportModal } from './components/ExportModal';
 import { ActiveModal, HeaderBar } from './components/HeaderBar';
 import { MediaLibraryModal } from './components/MediaLibraryModal';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { ProjectsModal } from './components/ProjectsModal';
 import {
   InspectorTab,
@@ -1406,6 +1407,8 @@ export default function App() {
           onClose={() => setActiveModal('none')}
         />
       )}
+
+      <OfflineIndicator lang={lang} />
     </div>
   );
 }

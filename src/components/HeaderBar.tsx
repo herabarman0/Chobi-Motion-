@@ -2,6 +2,7 @@ import React from 'react';
 import { Download } from 'lucide-react';
 import { Language } from '../types/editor';
 import { TRANSLATIONS } from '../utils/i18n';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type ActiveModal = 'none' | 'templates' | 'media' | 'projects' | 'export';
 
@@ -57,8 +58,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         })}
       </nav>
 
-      {/* Zone 3: 1 primary Export button (CapCut Cyan) */}
-      <div className="flex items-center shrink-0">
+      {/* Zone 3: PWA Install + Export button (CapCut Cyan) */}
+      <div className="flex items-center gap-2 shrink-0">
+        <PWAInstallButton lang={lang} />
         <button
           type="button"
           onClick={() => onSelectView('export')}
